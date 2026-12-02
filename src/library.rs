@@ -307,13 +307,21 @@ mod tests {
     /// from, beside it.
     const DESIGN: &str = include_str!("../examples/approval_unit.bpmn");
 
-    /// Where the example unit is, and what it is called.
+    /// Where the example unit is, and what it is called: its design's file
+    /// and its module named as a developer may name them, with quotes, a
+    /// backslash, backticks, a character beyond ASCII and a line break, so
+    /// the example cargo builds is generated from such names (open problem
+    /// 251). The module makes the crate `approval-unit`, whose library the
+    /// example is.
     const ORIGIN: process::generate::Origin<'static> = process::generate::Origin {
-        design: "approval_unit.bpmn",
+        design: "approval \"unit\" \\ `\u{e9}`\n.bpmn",
         format: process_bpmn::FORMAT,
-        module: "approval-unit",
+        module: "Approval\"Unit",
         version: (0, 1, 0),
     };
+
+    // The unit [`DESIGN`]'s process is, by the name the design gives it.
+    use crate::fixture::EXAMPLE_UNIT as UNIT;
 
     /// The unit [`DESIGN`] compiles into now: its crate's library source and
     /// its `[[modules]]` entry.
@@ -322,7 +330,7 @@ mod tests {
         let program = process_bpmn::Bpmn
             .compile(DESIGN, &process::NoResources)
             .expect("the design compiles");
-        process::generate::unit(&program, &ORIGIN)
+        process::generate::unit(&program, &ORIGIN).expect("the module's name makes a crate")
     }
 
     /// A node's configuration holding the module entry `module`, read.
@@ -379,7 +387,7 @@ mod tests {
             required_modules: Vec::new(),
             extensions: Vec::new(),
             module: Some(ORIGIN.module.to_string()),
-            unit: Some("Approval".to_string()),
+            unit: Some(UNIT.to_string()),
             settings: configure::LocationSettings::default(),
         };
         assert_eq!(to_open(units.clone(), &[process]), units);
@@ -452,9 +460,9 @@ mod tests {
         assert!(elsewhere[0].contains("would not open"), "{elsewhere:?}");
         let libraries = Libraries::open(&modules, &configuration).expect("opens");
         let flow = libraries
-            .flow(ORIGIN.module, "Approval")
+            .flow(ORIGIN.module, UNIT)
             .expect("its unit's flow");
-        assert_eq!(flow.declared().name, "Approval");
+        assert_eq!(flow.declared().name, UNIT);
         let arrived = |message| {
             Event::Arrived(Arrival {
                 message,

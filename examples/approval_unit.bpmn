@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- The design the runtime's example Work Process unit is generated from
      (approval_unit.rs, by process::generate): it waits for a second Message
-     of its Instance and publishes it. -->
+     of its Instance and publishes it. Its process is named with a quote, a
+     backslash, backticks, a character beyond ASCII and a line break, as a
+     design may name one, so the unit cargo builds is generated from such a
+     name (open problem 251). -->
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="D"
     targetNamespace="urn:example">
-  <bpmn:process id="Approval" isExecutable="true">
+  <bpmn:process id="Approval &quot;unit&quot; \ `&#233;`&#10;" isExecutable="true">
     <bpmn:startEvent id="S"/>
     <bpmn:receiveTask id="Wait"/>
     <bpmn:sendTask id="Send"/>

@@ -31,8 +31,9 @@ use crate::ffi::loaded_work_process::WORK_PROCESS;
 /// The design its turns are taken over.
 const DESIGN: &str = include_str!("../../examples/approval_unit.bpmn");
 
-/// The unit it is, as its descriptor's standard names it.
-pub(crate) const UNIT: &str = "Approval";
+// The unit it is, as its descriptor's standard names it: the one its design
+// declares.
+pub(crate) use crate::fixture::EXAMPLE_UNIT as UNIT;
 
 /// What one strict module is to be.
 #[derive(Clone, Copy, Debug)]

@@ -28,6 +28,12 @@ pub use lines::{Lines, LinesUnits};
 pub use published::{published, subscription};
 pub use signed::{configuration_folder, started, unsigned, write_signed};
 
+/// The unit the runtime's example design, `examples/approval_unit.bpmn`,
+/// declares: its process's name as a developer may write one, with quotes,
+/// a backslash, backticks, a character beyond ASCII and a line break (open
+/// problem 251). The library's tests and the strict unit both name it so.
+pub const EXAMPLE_UNIT: &str = "Approval \"unit\" \\ `\u{e9}`\n";
+
 /// Verifies every claim of its mechanism with the verdict it was given.
 pub struct Always(pub Mechanism, pub Verified);
 
