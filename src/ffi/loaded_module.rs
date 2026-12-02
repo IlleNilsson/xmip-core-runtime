@@ -12,13 +12,15 @@
 //! the first call that needs it. A node opens every Module its configuration
 //! starts through here, once, as it starts (`library.rs`, startup phase 6),
 //! and the descriptor the module filled is judged by `abi::accepts`, the one
-//! compatibility rule, beside the descriptor's own. A surface's probe of a
+//! compatibility rule, beside the descriptor's own, and its table's head
+//! against it (`lifecycle::head`), whatever the trait. A surface's probe of a
 //! library opens it through here too (`probed.rs`; ADR-0012, amendment
 //! 2026-11-17), so what a node would take and what a probe says are one
 //! opening and one judgment.
 //!
 //! What a loaded module is then *asked* is the trait's subject and lives with
-//! the trait: `loaded_contract.rs` for creation wave one's contract table.
+//! the trait: `loaded_contract.rs` for creation wave one's contract table;
+//! its lifecycle is every trait's alike, `lifecycle.rs`.
 //!
 //! **This file, the table it hands a module (`host_table.rs`) and the
 //! traits' tables (`loaded_contract.rs`, `loaded_work_process.rs`) are the
@@ -204,15 +206,18 @@ impl LoadedModule {
         )
     }
 
-    /// The instance kept only if the capability that asked takes it. Built
-    /// before the descriptor is judged, so a refusal leaves through `Drop`
-    /// and the instance is destroyed and the library closed: a module the
-    /// host will not take is still a module it created (ADR-0055: refused,
-    /// never half-loaded anyway).
+    /// The instance kept only if the capability that asked takes it and its
+    /// table's head agrees with its descriptor (`lifecycle::head`), whatever
+    /// its trait, before anything on the table is called. Built before
+    /// either is judged, so a refusal leaves through `Drop` and the instance
+    /// is destroyed and the library closed: a module the host will not take
+    /// is still a module it created (ADR-0055: refused, never half-loaded
+    /// anyway).
     #[cfg(feature = "dynamic-loading")]
     fn accepted(instance: Result<Self, Refused>, expected: &Expectation) -> Result<Self, String> {
         let loaded = instance.map_err(|refused| refused.sentence)?;
         accepts(&loaded.descriptor, expected)?;
+        crate::ffi::lifecycle::head(&loaded)?;
         Ok(loaded)
     }
 

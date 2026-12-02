@@ -189,6 +189,7 @@ fn heard(member: &Drawn, primary: Option<&str>, round: u64) -> Arc<Heard> {
         said: Said::Published {
             snapshot: Box::new(snapshot),
             drawing: Some(drawing),
+            naming: None,
         },
     })
 }

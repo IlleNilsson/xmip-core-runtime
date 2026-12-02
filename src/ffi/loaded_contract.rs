@@ -19,7 +19,7 @@ use abi::ffi::{ContractVtable, Diagnostic, Reader, Str, status};
 use abi::{Expectation, ModuleDescriptor};
 use codec::cursor::Cursor;
 
-use crate::ffi::lifecycle::Lifecycle;
+use crate::ffi::lifecycle::{self, Lifecycle};
 use crate::ffi::loaded_module::{LoadedModule, read_str};
 
 /// The trait this file drives, as `descriptor.module` spells it (ADR-0011).
@@ -61,9 +61,8 @@ impl<'a> LoadedContract<'a> {
     ///
     /// # Errors
     ///
-    /// A module that answers another trait, one that names `contract` and
-    /// carries no table, or a table whose own header disagrees with the
-    /// descriptor the host has just accepted.
+    /// A module that answers another trait, or one with no table or whose
+    /// table disagrees with its descriptor (`lifecycle::head`).
     pub fn of(module: &'a LoadedModule) -> Result<Self, String> {
         let descriptor = module.descriptor();
 
@@ -75,30 +74,14 @@ impl<'a> LoadedContract<'a> {
             ));
         }
 
-        if module.vtable().is_null() {
-            return Err(format!(
-                "{descriptor} names the '{CONTRACT}' trait and carries no table"
-            ));
-        }
+        lifecycle::head(module)?;
 
         // SAFETY: header section 7 — the table is the one named by
-        // `descriptor.module`, and that name has just been checked. The table
-        // is `'static` inside the library, which this borrow cannot outlive
-        // because `module` owns the library.
+        // `descriptor.module`, and that name has just been checked; `head`
+        // found it there and judged its head. The table lives inside the
+        // library until `destroy`, which this borrow cannot outlive because
+        // `module` owns both.
         let table = unsafe { &*module.vtable().cast::<ContractVtable>() };
-
-        if table.header.trait_major != descriptor.trait_major
-            || table.header.trait_minor != descriptor.trait_minor
-        {
-            return Err(format!(
-                "{descriptor} declares trait {}.{} and its table says {}.{}: \
-                 a module that disagrees with itself is not driven",
-                descriptor.trait_major,
-                descriptor.trait_minor,
-                table.header.trait_major,
-                table.header.trait_minor
-            ));
-        }
 
         Ok(Self { module, table })
     }
@@ -414,6 +397,7 @@ mod tests {
         let module = open();
         let contract = LoadedContract::of(&module).expect("the contract table");
 
+        contract.lifecycle().configure("").expect("configure");
         contract.lifecycle().start().expect("start");
 
         let bound = contract.bind("any").expect("a descriptor binds");

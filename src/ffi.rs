@@ -13,7 +13,8 @@ pub(crate) mod directory_watch;
 /// The table a module is created with (`XmipHost`), kept beside it.
 #[cfg(feature = "loader")]
 pub(crate) mod host_table;
-/// The lifecycle every table begins with (header section 8).
+/// The lifecycle every table begins with (header section 8), and a module
+/// held started.
 #[cfg(feature = "dynamic-loading")]
 pub mod lifecycle;
 /// The contract trait of a loaded module (ADR-0057 clause 8 step 2).
@@ -35,3 +36,7 @@ pub mod loaded_work_process;
 /// (`xmip_module_probe_v1`; ADR-0012, amendment 2026-11-17).
 #[cfg(feature = "loader")]
 pub mod probed;
+/// A module the tests link, which holds its host to the lifecycle every
+/// table begins with and records each call (header section 8).
+#[cfg(all(test, feature = "dynamic-loading"))]
+pub(crate) mod strict_unit;

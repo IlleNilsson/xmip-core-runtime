@@ -80,6 +80,7 @@ fn every_member() -> Gathered {
             said: Said::Published {
                 snapshot: Box::new(snapshot),
                 drawing: None,
+                naming: None,
             },
         }));
     }

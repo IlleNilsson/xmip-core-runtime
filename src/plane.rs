@@ -12,7 +12,7 @@
 //! a [`Published`] holds — a [`Board`] the program running the node posts
 //! its publication to — and the acts on the nodes of its process, each
 //! admitted by the [`Role`] its configuration grants that very caller
-//! ([`Grants`]) and audited, and held to its [`Limits`]. The surface's side is
+//! ([`Grants`]) and audited, and held to its limits ([`limits`]). The surface's side is
 //! [`Remote`], exported through `xmip_operate.h` section 17 so every
 //! language's surface follows a node the same way; and a cluster's view
 //! gathered from its members, each followed with a [`Remote`] ([`gather`]),
@@ -66,8 +66,6 @@ mod workers;
 pub use board::{Board, Published};
 #[cfg(feature = "node")]
 pub use grant::Grants;
-#[cfg(feature = "node")]
-pub use limits::Limits;
 pub use line::host_of;
 #[cfg(feature = "node")]
 pub use listener::Listener;

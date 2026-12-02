@@ -21,10 +21,11 @@ use crate::tuning::Tuning;
 impl Planned {
     /// Reach it: the program's own as it is, the node's own Storage node
     /// opened — the only one, or one of several settling with the others
-    /// which is the primary — and served where `[storage] listen` says, or
-    /// the Storage nodes listed reached; every Stream written in chunks of
-    /// `tuning`'s chunk, every dealing with a Storage node bounded by its
-    /// `[tuning]`.
+    /// which is the primary — and served where `[storage] listen` says, its
+    /// listener bounded by `[tuning] storage_connections`,
+    /// `storage_handshakes` and `storage_handshake` — or the Storage nodes
+    /// listed reached; every Stream written in chunks of `tuning`'s chunk,
+    /// every dealing with a Storage node bounded by its `[tuning]`.
     ///
     /// # Errors
     ///
@@ -90,6 +91,7 @@ impl Planned {
                         let server = StorageServer::several(&node, bound, &serving.identity)
                             .map_err(|problem| refused(problem.to_string()))?;
                         server.hold_waits(tuning.storage_wait);
+                        server.limit(tuning.storage_listener());
                         node.start(timings.silence + timings.timeout)
                             .map_err(|problem| refused(problem.to_string()))?;
                         (node.reaching(), Behind::Several(node), Some(server))
@@ -112,6 +114,7 @@ impl Planned {
                                 )
                                 .map_err(|problem| refused(problem.to_string()))?;
                                 server.hold_waits(tuning.storage_wait);
+                                server.limit(tuning.storage_listener());
                                 Some(server)
                             }
                             _ => None,

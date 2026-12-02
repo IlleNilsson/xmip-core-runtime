@@ -16,7 +16,9 @@
 //! surface following the node holds a connection of its own for its wait;
 //! a thread that answered one is kept for the next (`plane::workers`).
 //! How many it answers at once, how many may be in their handshake and how
-//! long a handshake may take are its [`Limits`] (`plane::limits`).
+//! long a handshake may take are its [`Limits`] (`plane::limits`), counted
+//! and bounded as every listener of Xmip's own parts is (`net::accepting`,
+//! `tls::bounded`).
 //! A stop wakes every wait, and ends every connection reading.
 
 mod accepting;
@@ -30,13 +32,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use xcore::lock::Locked;
 
+use net::accepting::Limits;
 use xaudit::program_audit::ProgramAudit;
 use xcore::{Clock, ExecutionPhase, Severity};
 
 use crate::act_watch::Door;
 use crate::plane::board::Published;
 use crate::plane::grant::Grants;
-use crate::plane::limits::Limits;
 use crate::plane::local::{self, Acceptor};
 use crate::plane::vouched::Relaying;
 use accepting::{Connections, accept, accept_local, ended};
@@ -104,7 +106,8 @@ impl Listener {
     /// none where it lists it not; every act, taken or refused, recorded
     /// in `audit`; a connection's HTTP/2 frames in a span counted on
     /// `clock`, the node's (ADR-0068, amendment 2026-11-16). Bounded by the
-    /// default [`Limits`] until [`Listener::limit`] sets others.
+    /// default [`Limits`] (`plane::limits::OPERATE`) until
+    /// [`Listener::limit`] sets others.
     ///
     /// # Errors
     ///
@@ -216,7 +219,7 @@ impl Listener {
     /// Bound it by `limits` from the next connection on (`[tuning]
     /// operate_connections`, `operate_handshakes`, `operate_handshake`).
     pub fn limit(&self, limits: Limits) {
-        *self.served.limits.locked() = limits;
+        self.served.counts.limit(limits);
     }
 
     /// Where it listens: `host:port`, or the local endpoint's path.

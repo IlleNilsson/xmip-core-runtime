@@ -37,7 +37,7 @@ pub use crate::protection::Protection;
 /// How long a client has to finish its handshake once it has connected; a
 /// wait on the socket, so one that never speaks costs its own thread this
 /// long and no one else anything. A node's operate listener takes it as
-/// its default for a handshake in all (`plane::limits`, `[tuning]
+/// its default for a handshake in all (`plane::limits::OPERATE`, `[tuning]
 /// operate_handshake`).
 pub const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 
@@ -209,34 +209,27 @@ impl Drop for SecureListener {
     }
 }
 
-/// Accept until stopped, each handshake on a thread of its own.
+/// Accept until stopped, each handshake on a thread of its own; an accept
+/// that failed asked again after a pause (`net::accepting::each`), never in
+/// a loop holding a processor.
 fn accept_all(bound: &TcpListener, config: &Arc<tls::ServerConfig>, waiting: &Arc<Waiting>) {
-    let mut backoff = crate::plane::limits::Backoff::default();
-    loop {
+    net::accepting::each(
         // bounded: a listener accepts as long as its host serves; a stop knocks
-        let accepted = bound.accept();
-        if waiting.stopping.load(Ordering::SeqCst) {
-            return;
-        }
-        let Ok((tcp, _)) = accepted else {
-            // Out of handles, or a connection reset before it was taken:
-            // asked again after a pause (`plane::limits`), never in a loop
-            // holding a processor.
-            backoff.failed();
-            continue;
-        };
-        backoff.succeeded();
-        let config = Arc::clone(config);
-        let shared = Arc::clone(waiting);
-        let spawned = std::thread::Builder::new()
-            .name("xmip-secure-handshake".to_string())
-            .spawn(move || shared.hand(SecureSession::handshaken(tcp, config, &shared)));
-        if let Err(failure) = spawned {
-            waiting.hand(Err(Unanswered::Failed(tls::TlsError::new(format!(
-                "starting a handshake's thread: {failure}"
-            )))));
-        }
-    }
+        || bound.accept(),
+        || waiting.stopping.load(Ordering::SeqCst),
+        |(tcp, _)| {
+            let config = Arc::clone(config);
+            let shared = Arc::clone(waiting);
+            let spawned = std::thread::Builder::new()
+                .name("xmip-secure-handshake".to_string())
+                .spawn(move || shared.hand(SecureSession::handshaken(tcp, config, &shared)));
+            if let Err(failure) = spawned {
+                waiting.hand(Err(Unanswered::Failed(tls::TlsError::new(format!(
+                    "starting a handshake's thread: {failure}"
+                )))));
+            }
+        },
+    );
 }
 
 /// One connection a web host's client made, its handshake finished.

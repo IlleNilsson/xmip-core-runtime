@@ -6,10 +6,14 @@
 //! folder the node's configuration is in ([`located`]).
 //!
 //! The loader is `ffi/loaded_module.rs`, and whether the host takes what it
-//! opened is `abi::accepts`, beside the descriptor's own rule. What is here is
-//! the order: which trait a Module is asked for, what the host drives of it,
-//! and the lifecycle the header gives every table — `configure` once, `start`,
-//! and `stop` before the library is let go (header section 8).
+//! opened is `abi::accepts`, beside the descriptor's own rule, and the
+//! table's head against the descriptor. What is here is the order: which
+//! trait a Module is asked for, and that each is taken started
+//! (`ffi::lifecycle::Started`), the lifecycle the header gives every table —
+//! `configure` once, `start`, and `stop` before the library is let go
+//! (header section 8) — a Work Process unit's module as a contract's: started
+//! once however many flows are taken from it, and stopped once, when the last
+//! is let go.
 
 use std::path::{Path, PathBuf};
 
@@ -58,17 +62,29 @@ pub fn to_open(
         .collect()
 }
 
-/// Every Module `modules` starts, opened from its library and started.
+/// Every Module `modules` starts, opened from its library and started, each
+/// stopped as it is let go (`ffi::lifecycle::Started`).
 #[cfg(feature = "dynamic-loading")]
+#[derive(Default)]
 pub struct Libraries {
-    opened: Vec<crate::ffi::loaded_module::LoadedModule>,
-    /// The Work Process units opened, each by its module and its unit.
+    opened: Vec<crate::ffi::lifecycle::Started>,
+    /// The Work Process units opened, each by its module and its unit:
+    /// started once, and stopped when the last flow taken from it is let go.
     flows: Vec<(
         String,
         String,
         std::sync::Arc<crate::ffi::loaded_work_process::UnitModule>,
     )>,
 }
+
+/// How an instance of a Module is made: the Module, and what the capability
+/// asking for it expects (`abi::accepts`).
+#[cfg(feature = "dynamic-loading")]
+type Create<'a> = dyn FnMut(
+        &ModuleConfiguration,
+        &abi::Expectation,
+    ) -> Result<crate::ffi::loaded_module::LoadedModule, String>
+    + 'a;
 
 #[cfg(feature = "dynamic-loading")]
 impl Libraries {
@@ -78,84 +94,33 @@ impl Libraries {
     ///
     /// # Errors
     /// One sentence per Module that could not be opened, was refused by
-    /// `abi::accepts`, claims a trait this host drives no table of, or
-    /// refused its own lifecycle. A Module opened before the failure is
-    /// stopped and let go.
+    /// `abi::accepts` or by its table's head, claims a trait this host
+    /// drives no table of, or refused its own lifecycle. Every Module
+    /// started is then stopped and let go, the one that refused included.
     pub fn open(modules: &[ModuleConfiguration], base: &Path) -> Result<Self, Vec<String>> {
-        use crate::ffi::loaded_contract::{CONTRACT, LoadedContract, expectation};
         use crate::ffi::loaded_module::LoadedModule;
-        use crate::ffi::loaded_work_process::{self, WORK_PROCESS};
 
-        let mut opened = Vec::new();
-        let mut flows = Vec::new();
-        let mut problems = Vec::new();
+        Self::taken(modules, &mut |module, expected| {
+            let path = located(module, base)?;
+            LoadedModule::open(&path, expected)
+                .map_err(|why| format!("the module '{}': {why}", module.name))
+        })
+    }
 
-        for module in modules {
-            let path = match located(module, base) {
-                Ok(path) => path,
-                Err(problem) => {
-                    problems.push(problem);
-                    continue;
-                }
-            };
-            if holds_only_work_processes(module) {
-                // A Work Process unit: opened once, its flow taken by every
-                // Work Process naming one of its units (`crate::work_step`).
-                match LoadedModule::open(&path, &loaded_work_process::expectation()) {
-                    Ok(loaded) => {
-                        // A unit's library holds one unit, its descriptor's
-                        // standard naming it (`process::export`), and the
-                        // manifest declares it (`abi::ModuleUnit`).
-                        let unit = loaded.descriptor().standard.clone();
-                        let declared = module.manifest.units.iter().any(|declared| {
-                            declared.name == unit
-                                && declared.capability == abi::UnitCapability::WorkProcess
-                        });
-                        if !declared {
-                            problems.push(format!(
-                                "the module '{}' holds the unit '{unit}', which its manifest \
-                                 does not declare as a {WORK_PROCESS} unit",
-                                module.name
-                            ));
-                            continue;
-                        }
-                        let loaded = loaded_work_process::UnitModule::shared(loaded);
-                        flows.push((module.name.clone(), unit, loaded));
-                    }
-                    Err(why) => problems.push(format!("the module '{}': {why}", module.name)),
-                }
-                continue;
-            }
-            let traits: Vec<&str> = module
-                .manifest
-                .capabilities
-                .iter()
-                .map(|claim| claimed_trait(&claim.capability))
-                .collect();
-            if traits != [CONTRACT] {
-                problems.push(format!(
-                    "the module '{}' claims {traits:?}; this runtime drives the \
-                     '{CONTRACT}' and '{WORK_PROCESS}' tables of a loaded module and no \
-                     other yet",
-                    module.name
-                ));
-                continue;
-            }
-            let loaded = LoadedModule::open(&path, &expectation()).and_then(|loaded| {
-                {
-                    let contract = LoadedContract::of(&loaded)?;
-                    contract.lifecycle().configure("")?;
-                    contract.lifecycle().start()?;
-                }
-                Ok(loaded)
-            });
-            match loaded {
-                Ok(loaded) => opened.push(loaded),
-                Err(why) => problems.push(format!("the module '{}': {why}", module.name)),
-            }
-        }
-
-        let libraries = Self { opened, flows };
+    /// Each of `modules` made by `create` and taken started, in order:
+    /// [`open`](Self::open)'s order, whatever makes an instance.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open).
+    fn taken(
+        modules: &[ModuleConfiguration],
+        create: &mut Create<'_>,
+    ) -> Result<Self, Vec<String>> {
+        let mut libraries = Self::default();
+        let problems: Vec<String> = modules
+            .iter()
+            .filter_map(|module| libraries.take(module, create).err())
+            .collect();
         if problems.is_empty() {
             Ok(libraries)
         } else {
@@ -164,10 +129,65 @@ impl Libraries {
         }
     }
 
+    /// `module` made by `create`, as the trait its manifest claims, and
+    /// kept started.
+    fn take(
+        &mut self,
+        module: &ModuleConfiguration,
+        create: &mut Create<'_>,
+    ) -> Result<(), String> {
+        use crate::ffi::lifecycle::Started;
+        use crate::ffi::loaded_contract::{self, CONTRACT};
+        use crate::ffi::loaded_work_process::{self, UnitModule, WORK_PROCESS};
+
+        let named = |why: String| format!("the module '{}': {why}", module.name);
+        if holds_only_work_processes(module) {
+            // A Work Process unit: opened once, its flow taken by every
+            // Work Process naming one of its units (`crate::work_step`).
+            let loaded = create(module, &loaded_work_process::expectation())?;
+            // A unit's library holds one unit, its descriptor's standard
+            // naming it (`process::export`), and the manifest declares it
+            // (`abi::ModuleUnit`).
+            let unit = loaded.descriptor().standard.clone();
+            let declared = module.manifest.units.iter().any(|declared| {
+                declared.name == unit && declared.capability == abi::UnitCapability::WorkProcess
+            });
+            if !declared {
+                return Err(format!(
+                    "the module '{}' holds the unit '{unit}', which its manifest does not \
+                     declare as a {WORK_PROCESS} unit",
+                    module.name
+                ));
+            }
+            let started = UnitModule::started(loaded).map_err(named)?;
+            self.flows.push((module.name.clone(), unit, started));
+            return Ok(());
+        }
+        let traits: Vec<&str> = module
+            .manifest
+            .capabilities
+            .iter()
+            .map(|claim| claimed_trait(&claim.capability))
+            .collect();
+        if traits != [CONTRACT] {
+            return Err(format!(
+                "the module '{}' claims {traits:?}; this runtime drives the '{CONTRACT}' and \
+                 '{WORK_PROCESS}' tables of a loaded module and no other yet",
+                module.name
+            ));
+        }
+        let loaded = create(module, &loaded_contract::expectation())?;
+        self.opened.push(Started::start(loaded, "").map_err(named)?);
+        Ok(())
+    }
+
     /// The Modules opened, each with the file it came from.
     pub fn modules(&self) -> impl Iterator<Item = &crate::ffi::loaded_module::LoadedModule> {
         let units = self.flows.iter().map(|(_, _, unit)| unit.module());
-        self.opened.iter().chain(units)
+        self.opened
+            .iter()
+            .map(crate::ffi::lifecycle::Started::module)
+            .chain(units)
     }
 
     /// The flow of the unit `unit` of the module `module`, where it was
@@ -183,22 +203,6 @@ impl Libraries {
             .ok_or_else(|| format!("no module '{module}' opened holds the unit '{unit}'"))?;
         crate::ffi::loaded_work_process::LoadedFlow::of(loaded.clone())
             .map(|flow| Box::new(flow) as Box<dyn process::Flow>)
-    }
-}
-
-/// Stopped before it is let go: the header's lifecycle ends with `stop`, and
-/// `LoadedModule`'s own drop then destroys the instance and unloads the
-/// library, in that order.
-#[cfg(feature = "dynamic-loading")]
-impl Drop for Libraries {
-    fn drop(&mut self) {
-        for loaded in &self.opened {
-            if let Ok(contract) = crate::ffi::loaded_contract::LoadedContract::of(loaded) {
-                // A module that refuses to stop is let go all the same: the
-                // node is stopping, and nothing is left to call it.
-                drop(contract.lifecycle().stop());
-            }
-        }
     }
 }
 
@@ -471,5 +475,147 @@ mod tests {
         );
         drop(flow);
         drop(libraries);
+    }
+
+    /// Each Module taken started and stopped through the header's lifecycle
+    /// (section 8), held by a module that refuses any other order and
+    /// records each call (`ffi::strict_unit`). Found by the outside review
+    /// of 2026-11-28: a Work Process unit's module was neither configured,
+    /// started nor stopped.
+    #[cfg(feature = "dynamic-loading")]
+    mod started {
+        use super::*;
+        use crate::ffi::loaded_contract::CONTRACT;
+        use crate::ffi::loaded_work_process::WORK_PROCESS;
+        use crate::ffi::strict_unit::{self, Plan, Record, UNIT};
+
+        /// What a Module started and then let go was made to do.
+        const STARTED: [&str; 4] = ["configure", "start", "stop", "destroy"];
+
+        /// A Module entry for each `(name, trait)`: a Work Process unit's
+        /// declaring the strict unit, or a contract's.
+        fn entries(named: &[(&str, &str)]) -> Vec<ModuleConfiguration> {
+            let [unit] = <[ModuleConfiguration; 1]>::try_from(modules(&generated().module))
+                .expect("one module");
+            named
+                .iter()
+                .map(|&(name, claimed)| {
+                    let mut entry = unit.clone();
+                    entry.name = name.to_string();
+                    if claimed == CONTRACT {
+                        entry.manifest.capabilities[0].capability = CONTRACT.to_string();
+                        entry.manifest.units.clear();
+                    }
+                    entry
+                })
+                .collect()
+        }
+
+        /// `modules` taken as a node takes them, each a strict module of the
+        /// trait its entry claims, refusing what `refuses` says of it; and
+        /// what each was made to do, in their order.
+        fn taken(
+            modules: &[ModuleConfiguration],
+            refuses: impl Fn(&str) -> Option<&'static str>,
+        ) -> (Result<Libraries, Vec<String>>, Vec<Record>) {
+            let mut records = Vec::new();
+            let taken = Libraries::taken(modules, &mut |module, expected| {
+                let plan = if holds_only_work_processes(module) {
+                    Plan::WORK_PROCESS
+                } else {
+                    Plan::CONTRACT
+                };
+                let refuses = refuses(&module.name);
+                let (loaded, record) = strict_unit::linked(Plan { refuses, ..plan }, expected);
+                records.push(record);
+                loaded
+            });
+            (taken, records)
+        }
+
+        #[test]
+        fn each_module_starts_once_and_a_unit_stops_once_its_last_flow_is_let_go() {
+            use process::{Arrival, Event, Instance};
+
+            let modules = entries(&[("checks", CONTRACT), ("approves", WORK_PROCESS)]);
+            let (libraries, records) = taken(&modules, |_| None);
+            let libraries = libraries.expect("both start");
+            let calls = |at: usize| records[at].calls();
+            assert_eq!(calls(0), ["configure", "start"]);
+            assert_eq!(calls(1), ["configure", "start"]);
+
+            let first = libraries.flow("approves", UNIT).expect("a flow");
+            let second = libraries
+                .flow("approves", UNIT)
+                .expect("another of the unit");
+            let arrived = Event::Arrived(Arrival {
+                message: 1,
+                values: Vec::new(),
+                keys: Vec::new(),
+            });
+            first
+                .advance(&mut Instance::new(), &arrived, 0)
+                .expect("a turn");
+            let turned = ["configure", "start", "declared", "declared", "advance"];
+            assert_eq!(calls(1), turned);
+
+            drop(libraries);
+            assert_eq!(calls(0), STARTED);
+            drop(first);
+            assert_eq!(calls(1), turned, "a flow still holds the unit started");
+            drop(second);
+            let stopped: Vec<&str> = turned.into_iter().chain(["stop", "destroy"]).collect();
+            assert_eq!(calls(1), stopped);
+        }
+
+        #[test]
+        fn a_module_refusing_its_lifecycle_leaves_none_started() {
+            let modules = entries(&[
+                ("checks", CONTRACT),
+                ("refuses-start", WORK_PROCESS),
+                ("refuses-configure", WORK_PROCESS),
+                ("checks-after", CONTRACT),
+            ]);
+            let (libraries, records) = taken(&modules, |name| match name {
+                "refuses-start" => Some("start"),
+                "refuses-configure" => Some("configure"),
+                _ => None,
+            });
+            let problems = libraries.err().expect("refused");
+            assert_eq!(problems.len(), 2, "{problems:?}");
+            assert!(
+                problems[0].contains("'refuses-start'") && problems[0].contains("to start"),
+                "{problems:?}"
+            );
+            assert!(
+                problems[1].contains("'refuses-configure'") && problems[1].contains("to configure"),
+                "{problems:?}"
+            );
+            // Asked to start, refused, and stopped all the same; never
+            // started where configure was refused; every other let go.
+            let calls: Vec<Vec<String>> = records.iter().map(Record::calls).collect();
+            assert_eq!(calls[0], STARTED);
+            assert_eq!(calls[1], STARTED);
+            assert_eq!(calls[2], ["configure", "destroy"]);
+            assert_eq!(calls[3], STARTED);
+        }
+
+        #[test]
+        fn a_table_disagreeing_with_its_descriptor_is_never_configured() {
+            let modules = entries(&[("approves", WORK_PROCESS)]);
+            let mut records = Vec::new();
+            let taken = Libraries::taken(&modules, &mut |_, expected| {
+                let plan = Plan {
+                    table: (1, 1),
+                    ..Plan::WORK_PROCESS
+                };
+                let (loaded, record) = strict_unit::linked(plan, expected);
+                records.push(record);
+                loaded
+            });
+            let problems = taken.err().expect("refused");
+            assert!(problems[0].contains("its table says 1.1"), "{problems:?}");
+            assert_eq!(records[0].calls(), ["destroy"]);
+        }
     }
 }

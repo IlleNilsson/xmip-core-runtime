@@ -6,8 +6,11 @@
 //! This is the host side of its table: what the unit declares, copied out
 //! once as it opens, and a turn — the Instance, the event and the time in
 //! `xmip-core-process`'s turn form — handed to `advance` and its answer
-//! read back. The unit keeps nothing between turns, so any thread asks it
-//! at any time.
+//! read back. Its module keeps the lifecycle every table begins with
+//! (section 8): configured and started once before any flow is taken from
+//! it, and stopped when the last flow lets it go ([`UnitModule`]). The unit
+//! keeps nothing between turns, so between its start and its stop any
+//! thread asks it at any time.
 //!
 //! The third of the files in this crate that cross the boundary inward;
 //! every `unsafe` block names the invariant that makes it sound.
@@ -20,6 +23,7 @@ use abi::ffi::{Slice, WorkProcessVtable, status};
 use process::form::{self, read_acts, write_turn};
 use process::{Act, Declared, Event, Flow, Instance, Refused};
 
+use crate::ffi::lifecycle::{self, Started};
 use crate::ffi::loaded_module::LoadedModule;
 
 /// The trait this file drives, as `descriptor.module` spells it: the work
@@ -36,28 +40,32 @@ pub fn expectation() -> Expectation {
 /// asked again with what it said it needs.
 const FIRST_ROOM: usize = 4096;
 
-/// A loaded Work Process unit's module, shared by every flow that asks it.
-pub struct UnitModule(LoadedModule);
+/// A loaded Work Process unit's module, started once and shared by every
+/// flow taken from it: stopped, then destroyed, when the last lets it go.
+pub struct UnitModule(Started);
 
 // SAFETY: header section 13 - a work process module keeps nothing between
-// turns, and `advance` may be called from any thread, many at once; the
-// table and the state live until `destroy`, which runs once, when the last
-// holder lets it go.
+// turns, and `advance` may be called from any thread, many at once, between
+// its start and its stop: it is started before it is shared, and stopped
+// only as the last holder lets it go, with no turn in flight. The table and
+// the state live until `destroy`, which runs once, right after that stop.
 unsafe impl Send for UnitModule {}
-// SAFETY: as above; nothing of it is changed after it opens.
+// SAFETY: as above; nothing of it is changed after it starts.
 unsafe impl Sync for UnitModule {}
 
 impl UnitModule {
-    /// `module`, shared.
-    #[must_use]
-    pub fn shared(module: LoadedModule) -> Arc<Self> {
-        Arc::new(Self(module))
+    /// `module` configured and started (header section 8), to be shared.
+    ///
+    /// # Errors
+    /// As [`Started::start`], which leaves nothing started.
+    pub fn started(module: LoadedModule) -> Result<Arc<Self>, String> {
+        Started::start(module, "").map(|started| Arc::new(Self(started)))
     }
 
     /// The module it is.
     #[must_use]
     pub const fn module(&self) -> &LoadedModule {
-        &self.0
+        self.0.module()
     }
 }
 
@@ -69,20 +77,22 @@ pub struct LoadedFlow {
 }
 
 // SAFETY: header section 13 — the module keeps nothing between turns and
-// `advance` may be called from any thread, many at once; the table and the
-// state live until `destroy`, which runs only once the last `Arc` of the
+// `advance` may be called from any thread, many at once, while it is
+// started, which it is for as long as an `Arc` of it is held; the table and
+// the state live until `destroy`, which runs only once the last `Arc` of the
 // module is let go.
 unsafe impl Send for LoadedFlow {}
 // SAFETY: as above; nothing of the flow is mutated after it opens.
 unsafe impl Sync for LoadedFlow {}
 
 impl LoadedFlow {
-    /// The flow of `module`, its table selected by its descriptor and what
-    /// it declares copied out.
+    /// The flow of `unit`, started, its table selected by its descriptor and
+    /// what it declares copied out.
     ///
     /// # Errors
-    /// A module of another trait, one with no table, or one whose declared
-    /// form does not read.
+    /// A module of another trait, one with no table or whose table disagrees
+    /// with its descriptor (`lifecycle::head`), or one whose declared form
+    /// does not read.
     pub fn of(unit: Arc<UnitModule>) -> Result<Self, String> {
         let module = unit.module();
         let descriptor = module.descriptor().clone();
@@ -91,14 +101,11 @@ impl LoadedFlow {
                 "{descriptor} does not answer the '{WORK_PROCESS}' trait"
             ));
         }
-        if module.vtable().is_null() {
-            return Err(format!(
-                "{descriptor} names '{WORK_PROCESS}' and carries no table"
-            ));
-        }
+        lifecycle::head(module)?;
         let table = module.vtable().cast::<WorkProcessVtable>();
         // SAFETY: the table is the one `descriptor.module` names, checked
-        // above, and lives in the library `module` holds.
+        // above, which `head` found and judged, and lives in the library
+        // `module` holds.
         let Some(declared) = (unsafe { (*table).declared }) else {
             return Err(format!("{descriptor} carries no 'declared'"));
         };
@@ -234,7 +241,8 @@ mod tests {
             >(xmip_create_module_v1)
         };
         let module = LoadedModule::linked(create, &expectation()).expect("created");
-        let flow = LoadedFlow::of(UnitModule::shared(module)).expect("its table drives");
+        let unit = UnitModule::started(module).expect("started");
+        let flow = LoadedFlow::of(unit).expect("its table drives");
         assert_eq!(flow.declared().name, "Approval");
         let mut instance = Instance::new();
         assert!(
@@ -253,6 +261,53 @@ mod tests {
         assert_eq!(
             flow.advance(&mut instance, &Event::Due, 0),
             Err(Refused::Ended)
+        );
+    }
+
+    /// Found by the outside review of 2026-11-28: a unit's table was driven
+    /// with its head never compared with its descriptor. The loader compares
+    /// them as it opens a module of any trait: a table that disagrees, in
+    /// major or in minor, is refused naming both, and neither `declared` nor
+    /// `advance` is called.
+    #[test]
+    fn a_table_that_disagrees_with_its_descriptor_is_refused_before_any_call() {
+        use crate::ffi::strict_unit::{self, Plan};
+
+        for table in [(2, 0), (1, 1)] {
+            let plan = Plan {
+                table,
+                ..Plan::WORK_PROCESS
+            };
+            let (taken, record) = strict_unit::linked(plan, &expectation());
+            let refusal = taken.expect_err("refused as it opens");
+            let says = format!("its table says {}.{}", table.0, table.1);
+            assert!(
+                refusal.contains("declares trait 1.0") && refusal.contains(&says),
+                "{refusal}"
+            );
+            assert_eq!(
+                record.calls(),
+                ["destroy"],
+                "nothing on its table was called"
+            );
+        }
+
+        let (taken, record) = strict_unit::linked(Plan::WORK_PROCESS, &expectation());
+        let module = taken.expect("a table that agrees is taken");
+        let flow = LoadedFlow::of(UnitModule::started(module).expect("starts")).expect("drives");
+        flow.advance(&mut Instance::new(), &arrived(1), 0)
+            .expect("a turn");
+        drop(flow);
+        assert_eq!(
+            record.calls(),
+            [
+                "configure",
+                "start",
+                "declared",
+                "advance",
+                "stop",
+                "destroy"
+            ]
         );
     }
 }

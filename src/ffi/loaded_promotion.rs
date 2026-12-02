@@ -23,7 +23,7 @@ use node::Stage;
 use xcore::ScalarValue;
 use xcore::settings::Given;
 
-use crate::ffi::lifecycle::Lifecycle;
+use crate::ffi::lifecycle::{self, Lifecycle};
 use crate::ffi::loaded_contract::read_source;
 use crate::ffi::loaded_module::{LoadedModule, read_str};
 
@@ -48,8 +48,8 @@ impl<'a> LoadedPromotion<'a> {
     /// Select this module's promote table, by the name in its descriptor.
     ///
     /// # Errors
-    /// A module that answers another trait, or names this one and carries
-    /// no table.
+    /// A module that answers another trait, or one with no table or whose
+    /// table disagrees with its descriptor (`lifecycle::head`).
     pub fn of(module: &'a LoadedModule) -> Result<Self, String> {
         let descriptor = module.descriptor();
         if descriptor.module != PROMOTE {
@@ -58,14 +58,10 @@ impl<'a> LoadedPromotion<'a> {
                 descriptor.module
             ));
         }
-        if module.vtable().is_null() {
-            return Err(format!(
-                "{descriptor} names the '{PROMOTE}' trait and carries no table"
-            ));
-        }
+        lifecycle::head(module)?;
         // SAFETY: header section 7 — the table is the one `descriptor.module`
-        // names, checked above, and lives in the library `module` holds,
-        // which this borrow cannot outlive.
+        // names, checked above, which `head` found and judged, and lives
+        // in the library `module` holds, which this borrow cannot outlive.
         let table = unsafe { &*module.vtable().cast::<PromoteVtable>() };
         Ok(Self { module, table })
     }

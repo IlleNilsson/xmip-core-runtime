@@ -190,16 +190,12 @@ pub const TUNING: &Settings = &Settings {
                       from as soon as another node puts a Message in one: the bound on one wait.",
             applies: Applies::Both,
         },
-        Setting {
-            name: "failed_window",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 10_000,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(FAILED_WINDOW))),
-            meaning: "The oldest failed Messages of each Send Port the node keeps and publishes.",
-            applies: Applies::Both,
-        },
+        count(
+            "failed_window",
+            (1, 10_000),
+            FAILED_WINDOW,
+            "The oldest failed Messages of each Send Port the node keeps and publishes.",
+        ),
         Setting {
             name: "send_chunks_per_thread",
             kind: Kind::Integer {
@@ -240,34 +236,26 @@ pub const TUNING: &Settings = &Settings {
             "How long a Storage node waits to hear from another, and how often a primary asks \
              the others what they are.",
         ),
-        Setting {
-            name: "storage_kept",
-            kind: Kind::Integer {
-                minimum: 1_048_576,
-                maximum: 68_719_476_736,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(standby::KEPT))),
-            meaning: "The bytes of each database's writes a primary keeps for a standby behind it.",
-            applies: Applies::Both,
-        },
+        count(
+            "storage_kept",
+            (1_048_576, 68_719_476_736),
+            standby::KEPT,
+            "The bytes of each database's writes a primary keeps for a standby behind it.",
+        ),
         duration(
             "storage_wait",
             persist::storage::HOLD,
             "The longest a Storage node holds one node's wait on its queues before it answers \
              that nothing moved.",
         ),
-        Setting {
-            name: "storage_unwaited",
-            kind: Kind::Integer {
-                minimum: 0,
-                maximum: 4_194_304,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(persist::storage::UNWAITED))),
-            meaning: "How many of what no node waits on now a Storage node keeps where its writer \
-                      left it, so a wait on one again reads nothing; past it the longest unwaited \
-                      is let go and read again when next waited on.",
-            applies: Applies::Both,
-        },
+        count(
+            "storage_unwaited",
+            (0, 4_194_304),
+            persist::storage::UNWAITED,
+            "How many of what no node waits on now a Storage node keeps where its writer left it, \
+             so a wait on one again reads nothing; past it the longest unwaited is let go and \
+             read again when next waited on.",
+        ),
         count(
             "storage_writer_kept",
             (0, 68_719_476_736),
@@ -276,33 +264,45 @@ pub const TUNING: &Settings = &Settings {
              decides on one does not read it from the store; past them the first kept is let go \
              and read again by the next write that asks.",
         ),
+        count(
+            "storage_connections",
+            (1, 65_536),
+            persist::storage::LISTENER.connections,
+            "The connections the node's own Storage node answers at once; one past them is \
+             closed as it is accepted.",
+        ),
+        count(
+            "storage_handshakes",
+            (1, 4096),
+            persist::storage::LISTENER.handshakes,
+            "The connections to the node's own Storage node that may be in their handshake at \
+             once; one past them is closed as it is accepted.",
+        ),
+        duration(
+            "storage_handshake",
+            persist::storage::LISTENER.handshake_within,
+            "How long a handshake with the node's own Storage node may take in all, however it \
+             is read.",
+        ),
         duration(
             "local_timeout",
             LOCAL_TIMEOUT,
             "How long a surface's call to this node's local endpoint waits for it.",
         ),
-        Setting {
-            name: "operate_connections",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 65_536,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(limits::CONNECTIONS))),
-            meaning: "The connections each operate listener of this node answers at once; one \
-                      past them is closed as it is accepted.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "operate_handshakes",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 4096,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(limits::HANDSHAKES))),
-            meaning: "The connections to the operate listener that may be in their handshake \
-                      at once; one past them is closed as it is accepted.",
-            applies: Applies::Both,
-        },
+        count(
+            "operate_connections",
+            (1, 65_536),
+            limits::CONNECTIONS,
+            "The connections each operate listener of this node answers at once; one past them \
+             is closed as it is accepted.",
+        ),
+        count(
+            "operate_handshakes",
+            (1, 4096),
+            limits::HANDSHAKES,
+            "The connections to the operate listener that may be in their handshake at once; \
+             one past them is closed as it is accepted.",
+        ),
         duration(
             "operate_handshake",
             HANDSHAKE_WITHIN,
@@ -328,7 +328,8 @@ pub const TUNING: &Settings = &Settings {
         duration(
             "sync_handshake",
             timing::HANDSHAKE,
-            "The most a sync link's TLS handshake waits on the other node.",
+            "How long a sync link's TLS handshake may take: in all, however it is read, where \
+             the sync listener answers it; each read where the node links to another.",
         ),
         duration(
             "sync_watch",
@@ -360,6 +361,20 @@ pub const TUNING: &Settings = &Settings {
             "sync_follow",
             timing::FOLLOW,
             "How often the cluster's members are read again when nothing says they changed.",
+        ),
+        count(
+            "sync_connections",
+            (1, 65_536),
+            timing::CONNECTIONS,
+            "The connections the node's sync listener answers at once; one past them is closed \
+             as it is accepted.",
+        ),
+        count(
+            "sync_handshakes",
+            (1, 4096),
+            timing::HANDSHAKES,
+            "The connections to the sync listener that may be in their handshake at once; one \
+             past them is closed as it is accepted.",
         ),
         duration(
             "connect_retransmit",

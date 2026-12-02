@@ -146,14 +146,24 @@ impl Reached {
     }
 
     /// What it reaches and how it stands, in words, and the chunk: what
-    /// the node says as it starts and publishes at `<node>/storage`.
+    /// the node says as it starts and publishes at `<node>/storage` —
+    /// where it serves the others, and while its listener closes every
+    /// connection past a count, that it does (`StorageServer::refusing`;
+    /// ADR-0031, amendment 2026-12-02).
     #[must_use]
     pub fn said(&self) -> String {
         let (_, what) = self.standing();
         let serving = self
-            .serving()
-            .map(|at| format!(", serving the others at {at}"))
-            .unwrap_or_default();
+            .serving
+            .locked()
+            .as_ref()
+            .map_or_else(String::new, |server| {
+                let refusing = server
+                    .refusing()
+                    .map(|refusing| format!(" ({refusing})"))
+                    .unwrap_or_default();
+                format!(", serving the others at {}{refusing}", server.address())
+            });
         format!(
             "{what}{serving}, Streams in chunks of {} KiB",
             self.chunk / 1024

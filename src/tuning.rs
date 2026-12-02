@@ -42,6 +42,9 @@
 //! storage_wait = "1m"                         # persist's storage::HOLD
 //! storage_unwaited = 16384                    # persist's storage::UNWAITED
 //! storage_writer_kept = 16777216              # persist's storage::WRITER_KEPT
+//! storage_connections = 1024                  # persist's storage::LISTENER.connections
+//! storage_handshakes = 64                     # persist's storage::LISTENER.handshakes
+//! storage_handshake = "5s"                    # persist's storage::LISTENER.handshake_within
 //! local_timeout = "2s"                        # plane::remote::LOCAL_TIMEOUT
 //! operate_connections = 256                   # plane::limits::CONNECTIONS
 //! operate_handshakes = 32                     # plane::limits::HANDSHAKES
@@ -56,6 +59,8 @@
 //! sync_retry = "50ms"                         # cluster's timing::RETRY
 //! sync_retry_most = "1s"                      # cluster's timing::RETRY_MOST
 //! sync_follow = "1m"                          # cluster's timing::FOLLOW
+//! sync_connections = 256                      # cluster's timing::CONNECTIONS
+//! sync_handshakes = 32                        # cluster's timing::HANDSHAKES
 //! connect_retransmit = "1s"                   # net::RETRANSMISSION.first
 //! connect_retransmissions = 1                 # net::RETRANSMISSION.times
 //! ```
@@ -63,6 +68,7 @@
 use std::time::Duration;
 
 use configure::LocationSettings;
+use net::accepting::Limits as Bounds;
 use persist::storage::standby::Timings;
 use schedule::pace::Pace;
 use serde::{Deserialize, Serialize};
@@ -111,6 +117,9 @@ pub struct Tuning {
     pub storage_wait: Duration,
     pub storage_unwaited: usize,
     pub storage_writer_kept: usize,
+    pub storage_connections: usize,
+    pub storage_handshakes: usize,
+    pub storage_handshake: Duration,
     pub local_timeout: Duration,
     pub operate_connections: usize,
     pub operate_handshakes: usize,
@@ -125,6 +134,8 @@ pub struct Tuning {
     pub sync_retry: Duration,
     pub sync_retry_most: Duration,
     pub sync_follow: Duration,
+    pub sync_connections: usize,
+    pub sync_handshakes: usize,
     pub connect_retransmit: Duration,
     pub connect_retransmissions: usize,
 }
@@ -198,6 +209,9 @@ impl Tuning {
             storage_wait: duration("storage_wait"),
             storage_unwaited: count("storage_unwaited"),
             storage_writer_kept: count("storage_writer_kept"),
+            storage_connections: count("storage_connections"),
+            storage_handshakes: count("storage_handshakes"),
+            storage_handshake: duration("storage_handshake"),
             local_timeout: duration("local_timeout"),
             operate_connections: count("operate_connections"),
             operate_handshakes: count("operate_handshakes"),
@@ -212,6 +226,8 @@ impl Tuning {
             sync_retry: duration("sync_retry"),
             sync_retry_most: duration("sync_retry_most"),
             sync_follow: duration("sync_follow"),
+            sync_connections: count("sync_connections"),
+            sync_handshakes: count("sync_handshakes"),
             connect_retransmit: duration("connect_retransmit"),
             connect_retransmissions: count("connect_retransmissions"),
         };
@@ -235,6 +251,8 @@ impl Tuning {
             retry: self.sync_retry,
             retry_most: self.sync_retry_most,
             follow: self.sync_follow,
+            connections: self.sync_connections,
+            handshakes: self.sync_handshakes,
         }
     }
 
@@ -321,11 +339,22 @@ impl Tuning {
 
     /// What bounds each of the node's operate listeners.
     #[must_use]
-    pub const fn operate(&self) -> crate::plane::Limits {
-        crate::plane::Limits {
+    pub const fn operate(&self) -> Bounds {
+        Bounds {
             connections: self.operate_connections,
             handshakes: self.operate_handshakes,
             handshake_within: self.operate_handshake,
+        }
+    }
+
+    /// What bounds the listener of the node's own Storage node, where it
+    /// serves one (`persist::storage::StorageServer::limit`).
+    #[must_use]
+    pub const fn storage_listener(&self) -> Bounds {
+        Bounds {
+            connections: self.storage_connections,
+            handshakes: self.storage_handshakes,
+            handshake_within: self.storage_handshake,
         }
     }
 }
@@ -368,7 +397,8 @@ mod tests {
         assert_eq!(tuning.storage_unwaited, persist::storage::UNWAITED);
         assert_eq!(tuning.storage_writer_kept, persist::storage::WRITER_KEPT);
         assert_eq!(tuning.local_timeout, LOCAL_TIMEOUT);
-        assert_eq!(tuning.operate(), crate::plane::Limits::default());
+        assert_eq!(tuning.operate(), crate::plane::limits::OPERATE);
+        assert_eq!(tuning.storage_listener(), persist::storage::LISTENER);
         assert_eq!(tuning.sync(), xcluster::Timing::default());
         let said = read("sync_beat = \"250ms\"\nsync_follow = \"5s\"").expect("read");
         assert_eq!(
@@ -429,9 +459,25 @@ mod tests {
              send_chunks_per_thread = 9\nstream_stall = \"40ms\"\noperate_connections = 8\n\
              operate_handshakes = 2\noperate_handshake = \"750ms\"\nstorage_wait = \"10s\"\n\
              storage_unwaited = 64\noperate_act = \"250ms\"\nconnect_retransmit = \"300ms\"\n\
-             connect_retransmissions = 0\nstorage_writer_kept = 32\n",
+             connect_retransmissions = 0\nstorage_writer_kept = 32\nstorage_connections = 40\n\
+             storage_handshakes = 4\nstorage_handshake = \"2s\"\nsync_connections = 12\n\
+             sync_handshakes = 3\n",
         )
         .expect("reads");
+        // What bounds the node's own Storage node's listener, and its sync
+        // listener, against a peer that holds it up.
+        assert_eq!(
+            tuning.storage_listener(),
+            Bounds {
+                connections: 40,
+                handshakes: 4,
+                handshake_within: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(
+            (tuning.sync().connections, tuning.sync().handshakes),
+            (12, 3)
+        );
         // What every Storage node's writer keeps: the only one's, and a
         // primary's among several, through what bounds its dealings.
         assert_eq!(tuning.storage_writer_kept, 32);
@@ -451,7 +497,7 @@ mod tests {
         assert_eq!(tuning.storage().unwaited, 64);
         assert_eq!(
             tuning.operate(),
-            crate::plane::Limits {
+            Bounds {
                 connections: 8,
                 handshakes: 2,
                 handshake_within: Duration::from_millis(750),

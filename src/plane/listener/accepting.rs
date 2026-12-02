@@ -1,17 +1,20 @@
-//! How an operate listener accepts its connections: each answered on one of
-//! its threads (`plane::workers`) within its [`Limits`] — one past them
-//! closed as it is accepted and told to the audit once, the handshake of
-//! one taken bounded in all — and each kept among its connections until it
-//! has ended, so a stop ends every one reading.
+//! How an operate listener accepts its connections (`net::accepting`):
+//! each answered on one of its threads (`plane::workers`) within its counts
+//! — one past them closed as it is accepted and told to the audit once, the
+//! handshake of one taken bounded in all (`tls::bounded`) — and each kept
+//! among its connections until it has ended, so a stop ends every one
+//! reading.
 
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use xcore::lock::Locked;
 
+use net::accepting::{Counts, Refused};
+
 use super::{Serve, WAKE};
-use crate::plane::limits::{Backoff, Handshaking, Limits};
+use crate::plane::limits::OPERATE;
 use crate::plane::local::{Acceptor, Cancel};
 use crate::plane::served::{answer, answer_local, noted};
 use crate::plane::workers::Workers;
@@ -23,36 +26,34 @@ pub(super) struct Connection {
     cancel: Option<Cancel>,
 }
 
-/// The connections being answered, the threads answering them, what bounds
-/// them, the handshakes in progress, and whether a connection past a bound
-/// was told to the audit since one was last taken.
-#[derive(Default)]
+/// The connections being answered, the threads answering them, and what
+/// it takes at once, counted within its limits.
 pub(super) struct Served {
     pub(super) connections: Mutex<Vec<Connection>>,
     pub(super) workers: Arc<Workers>,
-    pub(super) limits: Mutex<Limits>,
-    handshaking: Arc<AtomicUsize>,
-    refusing: AtomicBool,
+    pub(super) counts: Counts,
 }
 
-impl Served {
-    /// Whether `most` connections are being answered already.
-    fn full(&self, most: usize) -> bool {
-        let mut connections = self.connections.locked();
-        connections.retain(|connection| !connection.done.load(Ordering::SeqCst));
-        connections.len() >= most
-    }
-
-    /// A connection from `peer` closed for going past `most` of `bound`,
-    /// told to the audit where it is the first since one was taken.
-    fn refused(&self, serve: &Serve, peer: &str, (most, bound): (usize, &str)) {
-        if !self.refusing.swap(true, Ordering::SeqCst) {
-            let said = format!(
-                "refused: the listener takes {most} {bound} at once ([tuning] operate_{bound}); \
-                 every connection past them is closed until one ends"
-            );
-            noted(serve, peer, &said);
+impl Default for Served {
+    fn default() -> Self {
+        Self {
+            connections: Mutex::default(),
+            workers: Arc::default(),
+            counts: Counts::new(OPERATE),
         }
+    }
+}
+
+/// A connection from `peer` closed for going past a bound, told to the
+/// audit where it is the first since one was taken.
+fn refused(serve: &Serve, peer: &str, refused: Refused) {
+    if refused.first {
+        let Refused { bound, most, .. } = refused;
+        let said = format!(
+            "refused: the listener takes {most} {bound} at once ([tuning] operate_{bound}); \
+             every connection past them is closed until one ends"
+        );
+        noted(serve, peer, &said);
     }
 }
 
@@ -71,64 +72,42 @@ pub(super) fn ended(connection: &Connection) {
     }
 }
 
-/// Each connection accepted answered, within the listener's [`Limits`]: one
-/// past them closed as it is accepted, the handshake of one taken bounded in
-/// all.
+/// Each connection accepted answered within the listener's counts: one
+/// past them closed as it is accepted, the handshake of one taken bounded
+/// in all.
 pub(super) fn accept(listener: &TcpListener, serve: &Arc<Serve>, served: &Connections) {
-    let mut backoff = Backoff::default();
-    loop {
+    net::accepting::each(
         // bounded: a listener waits as long as its node runs; a stop wakes it
-        let accepted = listener.accept();
-        if serve.stopped() {
-            return;
-        }
-        let Ok((connection, peer)) = accepted else {
-            backoff.failed();
-            continue;
-        };
-        backoff.succeeded();
-        let limits = *served.limits.locked();
-        if served.full(limits.connections) {
-            served.refused(
-                serve,
-                &peer.to_string(),
-                (limits.connections, "connections"),
-            );
-            continue;
-        }
-        let Some(handshaking) = Handshaking::begun(&served.handshaking, limits.handshakes) else {
-            served.refused(serve, &peer.to_string(), (limits.handshakes, "handshakes"));
-            continue;
-        };
-        let bound = (limits.handshake_within, handshaking);
-        let serve = Arc::clone(serve);
-        answered(served, None, move || {
-            answer(connection, peer, &serve, bound)
-        });
-    }
+        || listener.accept(),
+        || serve.stopped(),
+        |(connection, peer)| match served.counts.take() {
+            Ok(taken) => {
+                let serve = Arc::clone(serve);
+                answered(served, None, move || {
+                    answer(connection, peer, &serve, taken);
+                });
+            }
+            Err(refusal) => refused(serve, &peer.to_string(), refusal),
+        },
+    );
 }
 
 pub(super) fn accept_local(acceptor: &Acceptor, serve: &Arc<Serve>, served: &Connections) {
-    let mut backoff = Backoff::default();
-    loop {
-        let accepted = acceptor.accept();
-        if serve.stopped() {
-            return;
-        }
-        let Ok(stream) = accepted else {
-            backoff.failed();
-            continue;
-        };
-        backoff.succeeded();
-        let most = served.limits.locked().connections;
-        if served.full(most) {
-            served.refused(serve, "the local endpoint", (most, "connections"));
-            continue;
-        }
-        let cancel = stream.cancel();
-        let serve = Arc::clone(serve);
-        answered(served, Some(cancel), move || answer_local(stream, &serve));
-    }
+    net::accepting::each(
+        || acceptor.accept(),
+        || serve.stopped(),
+        |stream| match served.counts.take_connection() {
+            Ok(counted) => {
+                let cancel = stream.cancel();
+                let serve = Arc::clone(serve);
+                answered(served, Some(cancel), move || {
+                    answer_local(stream, &serve);
+                    drop(counted);
+                });
+            }
+            Err(refusal) => refused(serve, "the local endpoint", refusal),
+        },
+    );
 }
 
 /// `work` answered on one of the listener's threads (`plane::workers`),
@@ -144,6 +123,5 @@ fn answered(served: &Connections, cancel: Option<Cancel>, work: impl FnOnce() + 
     }));
     if running {
         connections.push(Connection { done, cancel });
-        served.refusing.store(false, Ordering::SeqCst);
     }
 }

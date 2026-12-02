@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use context::AuthenticatedIdentity;
+use net::accepting::Taken;
 use net::http::{Request, Response};
 use net::http2::{Boxed, BoxedServer};
 use net::watched::Watched;
@@ -30,7 +31,6 @@ use crate::plane::call::{self, ACT, NONCES, PUBLICATION, SECRET, SECRETS, UNVOUC
 use crate::plane::call::{CLUSTER, CLUSTER_WAIT, WATCH};
 use crate::plane::caller;
 use crate::plane::grant::Presented;
-use crate::plane::limits::{Handshaking, handshaken};
 use crate::plane::listener::Serve;
 use crate::plane::local::Stream;
 use crate::plane::role::{Role, admitted};
@@ -44,27 +44,29 @@ const PATIENCE: Duration = Duration::from_secs(5);
 pub const AUDIT_ACTION: &str = "act";
 
 /// Serve one network connection until the surface or the listener ends
-/// it: mutual TLS agreeing `h2`, its handshake finished within the first of
-/// `bound` in all and counted in progress by the second until it has, the
-/// caller what the authentication gate answers for its certificate
+/// it: mutual TLS agreeing `h2`, its handshake finished within `taken`'s
+/// deadline in all (`tls::bounded`) and counted in progress until it has,
+/// the connection counted until it ends (`net::accepting`), the caller
+/// what the authentication gate answers for its certificate
 /// (`plane::caller::certificate`) and its role the one granted it.
-pub(crate) fn answer(
-    connection: TcpStream,
-    peer: SocketAddr,
-    serve: &Serve,
-    bound: (Duration, Handshaking),
-) {
-    let (within, handshaking) = bound;
+pub(crate) fn answer(connection: TcpStream, peer: SocketAddr, serve: &Serve, taken: Taken) {
+    let Taken {
+        connection: _counted,
+        handshake,
+        within,
+    } = taken;
     let Some(config) = serve.config.as_ref() else {
         return;
     };
+    let stopped = || serve.stopped();
     let guarded = connection
         .set_nodelay(true)
         .map_err(|error| error.to_string())
         .and_then(|()| tls::server(connection, Arc::clone(config)).map_err(|e| e.message))
         .and_then(|mut guarded| {
-            handshaken(&mut guarded, within)?;
-            drop(handshaking);
+            tls::bounded::handshaken(&mut guarded, within, (WATCH, &stopped))
+                .map_err(|unanswered| tls::TlsError::from(unanswered).message)?;
+            drop(handshake);
             let agreed = tls::alpn::agreed(&mut guarded).map_err(|e| e.message)?;
             if agreed.as_deref() != Some(b"h2") {
                 return Err("refused: the surface did not agree h2".to_string());

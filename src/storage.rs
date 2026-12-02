@@ -898,4 +898,34 @@ mod tests {
             "{refused}"
         );
     }
+
+    /// A node serving its own Storage node holds that listener to its
+    /// `[tuning] storage_connections`, and says at `<node>/storage` while it
+    /// closes connections past them (ADR-0031, amendment 2026-12-02).
+    #[test]
+    fn a_node_serving_its_storage_node_holds_the_listener_to_its_tuning_and_says_it_refuses() {
+        use net::fixture::holding::{closed, silent};
+        let authority = crate::fixture::Authority::new();
+        let directory = authority.directory.to_path_buf();
+        certified(&authority, 1);
+        let listen = net::fixture::unheld().to_string();
+        let roles = (0, "executing, storage");
+        let (mut document, path) = reaching_node(&directory, roles, &[], Some(&listen));
+        let one = configure::LocationSettings("storage_connections = 1".parse().expect("TOML"));
+        document.tuning.0.extend(one.0);
+        let reached = opened(&document, &path);
+        assert!(!reached.said().contains("refusing"), "{}", reached.said());
+        let at = reached.serving().expect("serving");
+        let patience = std::time::Duration::from_secs(5);
+        let held = silent(at, patience);
+        let mut past = silent(at, patience);
+        assert!(closed(&mut past), "past its one connection");
+        let said = reached.said();
+        assert!(
+            said.contains("refusing") && said.contains("storage_connections"),
+            "{said}"
+        );
+        drop(held);
+        reached.stop();
+    }
 }
