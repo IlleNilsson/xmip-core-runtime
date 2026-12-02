@@ -233,8 +233,9 @@ pub const TUNING: &Settings = &Settings {
         duration(
             "storage_silence",
             standby::SILENCE,
-            "How long a Storage node waits to hear from another, and how often a primary asks \
-             the others what they are.",
+            "How long a Storage node waits to hear from another, how often a primary asks the \
+             others what they are, and the least time between two rounds of asking them again \
+             for a node's certificate none presented.",
         ),
         count(
             "storage_kept",
