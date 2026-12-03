@@ -26,6 +26,7 @@ use xcore::lock::Locked;
 
 use xcore::fastest::FastestOfFive;
 
+use crate::budget::Over;
 use crate::generation::ReceivedWork;
 use crate::message_path::Carried;
 use authenticate::Refusal;
@@ -60,6 +61,11 @@ pub enum Refused {
     /// cannot be read: bytes where text is compared, or a prefix no loaded
     /// route technology provides (ADR-0046, amended 2026-09-24).
     Promotion(SourceError),
+    /// Verified and permitted, and above the ceiling its Receive Location
+    /// holds a Message whole to, where a step must hold it whole: never read
+    /// whole, its sender refused and so still answering for it (open
+    /// problems 38 and 50; the owner, 2026-12-02).
+    Ceiling(Over),
 }
 
 impl fmt::Display for Refused {
@@ -69,6 +75,7 @@ impl fmt::Display for Refused {
             Self::Authentication(refusal, _) => write!(f, "{refusal}"),
             Self::Authorization(decision) => write!(f, "{decision}"),
             Self::Promotion(error) => write!(f, "{error}"),
+            Self::Ceiling(over) => write!(f, "{over}"),
         }
     }
 }

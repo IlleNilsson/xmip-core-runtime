@@ -4,9 +4,9 @@
 use persist::storage::{client, standby};
 use schedule::pace::{RECEIVE_BACKOFF, RECEIVE_DRAIN, RECEIVE_POLL, RECEIVE_SWEEP};
 use xcluster::timing;
-use xcore::settings::{Applies, Fixed, Kind, Presence, Setting, Settings};
+use xcore::settings::Settings;
 
-use super::row::{as_integer, count, duration};
+use super::row::{count, duration, optional};
 use crate::act_watch::OPERATE_ACT;
 use crate::budget::{
     NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD, RECEIVE_CHUNKS_PER_THREAD, SEND_CHUNKS_PER_THREAD,
@@ -26,195 +26,138 @@ use crate::work_step::{WORK_SCAN, WORK_THREADS_PER_HARDWARE_THREAD};
 pub const TUNING: &Settings = &Settings {
     technology: "[tuning]",
     settings: &[
-        Setting {
-            name: "tcp_segment",
-            kind: Kind::Integer {
-                minimum: 536,
-                maximum: 9000,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(transport::TCP_SEGMENT))),
-            meaning: "The bytes one TCP segment carries on this node's network, a chunk's unit.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "segments",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 1024,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(SEGMENTS))),
-            meaning: "The TCP segments one chunk of a Stream written to the Ledger holds.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_threads_per_hardware_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 64,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(
-                RECEIVE_THREADS_PER_HARDWARE_THREAD,
-            ))),
-            meaning: "The most threads a Receive Location's pool runs per hardware thread.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_idle",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(RECEIVE_IDLE)),
-            meaning: "How long a receive thread with nothing to do waits before it ends.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_poll",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(RECEIVE_POLL)),
-            meaning: "How long a polled Receive Location that found nothing rests.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_sweep",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(RECEIVE_SWEEP)),
-            meaning: "How long a Receive Location whose far end tells it of a change rests \
-                      when no word comes: its recovery sweep.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_backoff",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(RECEIVE_BACKOFF)),
-            meaning: "How long a polled Receive Location rests after a failure that may mend.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_drain",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(RECEIVE_DRAIN)),
-            meaning: "How long a stopping Receive Location goes on taking what its far end \
-                      already let go of.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_handshake",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(transport::guard::HANDSHAKE)),
-            meaning: "The most each read of a TLS handshake a Receive Location terminates \
-                      waits on the client, apart from the Location's own wait.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_turn",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(transport::serving::TURN)),
-            meaning: "The most one caller's turn on a Receive Location takes, every read of it \
-                      given only what is left; a caller past it is turned away.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "node_receive_threads_per_hardware_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 256,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(
-                NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD,
-            ))),
-            meaning: "The most arrivals the node carries at once across all its Receive \
-                      Locations, per hardware thread.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "receive_chunks_per_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 4096,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(RECEIVE_CHUNKS_PER_THREAD))),
-            meaning: "The chunks of Streams the node's carries hold at once, per arrival the \
-                      node carries at once.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "send_threads_per_hardware_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 64,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(
-                SEND_THREADS_PER_HARDWARE_THREAD,
-            ))),
-            meaning: "The most threads the Send pool runs per hardware thread.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "send_idle",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(SEND_IDLE)),
-            meaning: "How long a send thread with nothing to do waits before it ends.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "send_lease",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(SEND_LEASE)),
-            meaning: "How long a claim on a Message holds before it lapses, unless renewed.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "send_scan",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(SEND_SCAN)),
-            meaning: "How often the queues this node sends are read for unclaimed Messages, \
-                      apart from as soon as another node puts one in: the bound on one wait.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "work_threads_per_hardware_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 64,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(
-                WORK_THREADS_PER_HARDWARE_THREAD,
-            ))),
-            meaning: "The most threads the Work pool runs per hardware thread, and so the most \
-                      turns the Work Process step holds at once.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "work_scan",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(WORK_SCAN)),
-            meaning: "How often the queues of the Work Processes this node runs are read, apart \
-                      from as soon as another node puts a Message in one: the bound on one wait.",
-            applies: Applies::Both,
-        },
+        count(
+            "tcp_segment",
+            (536, 9000),
+            transport::TCP_SEGMENT,
+            "The bytes one TCP segment carries on this node's network, a chunk's unit.",
+        ),
+        count(
+            "segments",
+            (1, 1024),
+            SEGMENTS,
+            "The TCP segments one chunk of a Stream written to the Ledger holds.",
+        ),
+        count(
+            "receive_threads_per_hardware_thread",
+            (1, 64),
+            RECEIVE_THREADS_PER_HARDWARE_THREAD,
+            "The most threads a Receive Location's pool runs per hardware thread.",
+        ),
+        duration(
+            "receive_idle",
+            RECEIVE_IDLE,
+            "How long a receive thread with nothing to do waits before it ends.",
+        ),
+        duration(
+            "receive_poll",
+            RECEIVE_POLL,
+            "How long a polled Receive Location that found nothing rests.",
+        ),
+        duration(
+            "receive_sweep",
+            RECEIVE_SWEEP,
+            "How long a Receive Location whose far end tells it of a change rests when no word \
+             comes: its recovery sweep.",
+        ),
+        duration(
+            "receive_backoff",
+            RECEIVE_BACKOFF,
+            "How long a polled Receive Location rests after a failure that may mend.",
+        ),
+        duration(
+            "receive_drain",
+            RECEIVE_DRAIN,
+            "How long a stopping Receive Location goes on taking what its far end already let \
+             go of.",
+        ),
+        duration(
+            "receive_handshake",
+            transport::guard::HANDSHAKE,
+            "The most each read of a TLS handshake a Receive Location terminates waits on the \
+             client, apart from the Location's own wait.",
+        ),
+        duration(
+            "receive_turn",
+            transport::serving::TURN,
+            "The most one caller's turn on a Receive Location takes, every read of it given only \
+             what is left; a caller past it is turned away.",
+        ),
+        count(
+            "node_receive_threads_per_hardware_thread",
+            (1, 256),
+            NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD,
+            "The most arrivals the node carries at once across all its Receive Locations, per \
+             hardware thread.",
+        ),
+        count(
+            "receive_chunks_per_thread",
+            (1, 4096),
+            RECEIVE_CHUNKS_PER_THREAD,
+            "The chunks of Streams the node's carries hold at once, per arrival the node carries \
+             at once.",
+        ),
+        count(
+            "send_threads_per_hardware_thread",
+            (1, 64),
+            SEND_THREADS_PER_HARDWARE_THREAD,
+            "The most threads the Send pool runs per hardware thread.",
+        ),
+        duration(
+            "send_idle",
+            SEND_IDLE,
+            "How long a send thread with nothing to do waits before it ends.",
+        ),
+        duration(
+            "send_lease",
+            SEND_LEASE,
+            "How long a claim on a Message holds before it lapses, unless renewed.",
+        ),
+        duration(
+            "send_scan",
+            SEND_SCAN,
+            "How often the queues this node sends are read for unclaimed Messages, apart from as \
+             soon as another node puts one in: the bound on one wait.",
+        ),
+        count(
+            "work_threads_per_hardware_thread",
+            (1, 64),
+            WORK_THREADS_PER_HARDWARE_THREAD,
+            "The most threads the Work pool runs per hardware thread, and so the most turns the \
+             Work Process step holds at once.",
+        ),
+        duration(
+            "work_scan",
+            WORK_SCAN,
+            "How often the queues of the Work Processes this node runs are read, apart from as \
+             soon as another node puts a Message in one: the bound on one wait.",
+        ),
         count(
             "failed_window",
             (1, 10_000),
             FAILED_WINDOW,
             "The oldest failed Messages of each Send Port the node keeps and publishes.",
         ),
-        Setting {
-            name: "send_chunks_per_thread",
-            kind: Kind::Integer {
-                minimum: 1,
-                maximum: 65_536,
-            },
-            presence: Presence::Default(Fixed::Integer(as_integer(SEND_CHUNKS_PER_THREAD))),
-            meaning: "The chunks of Messages the node's sends hold at once, per thread of the \
-                      Send pool.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "stream_stall",
-            kind: Kind::Duration,
-            presence: Presence::Default(Fixed::Duration(STREAM_STALL)),
-            meaning: "How long a send taking no chunk of a Stream holds the sends of it ahead \
-                      back before they leave it behind to read from Storage.",
-            applies: Applies::Both,
-        },
+        count(
+            "send_chunks_per_thread",
+            (1, 65_536),
+            SEND_CHUNKS_PER_THREAD,
+            "The chunks of Messages the node's sends hold at once, per thread of the Send pool.",
+        ),
+        optional(
+            "whole_chunks",
+            (1, 1_048_576),
+            "The most chunks of one Message a step that must hold it whole takes — a bound \
+             schema, a path into its content, a transport that gathers it; above, the Message is \
+             refused in words, a receive before its sender is told. Where it says nothing, the \
+             smaller of the node's byte budgets, its carries' and its sends'.",
+        ),
+        duration(
+            "stream_stall",
+            STREAM_STALL,
+            "How long a send taking no chunk of a Stream holds the sends of it ahead back before \
+             they leave it behind to read from Storage.",
+        ),
         duration(
             "storage_timeout",
             client::TIMEOUT,
@@ -384,16 +327,12 @@ pub const TUNING: &Settings = &Settings {
              each later wait twice the one before: the initial retransmission timeout, at most \
              65,534 ms on Windows.",
         ),
-        Setting {
-            name: "connect_retransmissions",
-            kind: Kind::Integer {
-                minimum: 0,
-                maximum: 8,
-            },
-            presence: Presence::Default(Fixed::Integer(net::RETRANSMISSION.times as i64)),
-            meaning: "How many times a TCP connect sends a SYN nobody answered again; a refusal \
-                      is answered at once and never asked again.",
-            applies: Applies::Both,
-        },
+        count(
+            "connect_retransmissions",
+            (0, 8),
+            net::RETRANSMISSION.times as usize,
+            "How many times a TCP connect sends a SYN nobody answered again; a refusal is \
+             answered at once and never asked again.",
+        ),
     ],
 };

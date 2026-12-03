@@ -5,7 +5,9 @@ use authenticate::{Acceptance, Authenticator};
 use configure::{ConfiguredLocation, PartyConfiguration};
 use receive::IdentityPolicy;
 
+use crate::budget::Ceiling;
 use crate::sequence::Point;
+use crate::tuning::Tuning;
 
 /// What arrival asks of the Receive Location a Stream came in at: its name,
 /// the closed set of mechanisms and Parties it accepts (ADR-0019 clause 1)
@@ -22,6 +24,12 @@ pub struct ReceiveGate {
     /// The sequences its Streams hold a place in end to end: its own by
     /// default, one Stream at a time (`crate::sequence`).
     pub points: Vec<Point>,
+    /// The most of one Message a step at this Location holds whole: the
+    /// node's as it starts, of a node whose `[tuning]` says nothing until
+    /// then. A Message above it meets such a step refused in words before
+    /// its sender is told (`crate::arrival`); open problem 256 lifts it for
+    /// a Location that takes large Messages.
+    pub ceiling: Ceiling,
 }
 
 impl ReceiveGate {
@@ -76,6 +84,7 @@ impl ReceiveGate {
                 },
                 port: String::new(),
                 points: vec![Point::receive_location(&configured.name)],
+                ceiling: Ceiling::node(&Tuning::default()),
             })
         } else {
             Err(problems)
@@ -83,7 +92,7 @@ impl ReceiveGate {
     }
 
     /// A gate named `location` accepting `accept`, with the default identity
-    /// policy.
+    /// policy and the ceiling of a node whose `[tuning]` says nothing.
     #[must_use]
     pub fn new(location: &str, accept: Acceptance) -> Self {
         Self {
@@ -92,6 +101,7 @@ impl ReceiveGate {
             identity: IdentityPolicy::default(),
             port: String::new(),
             points: vec![Point::receive_location(location)],
+            ceiling: Ceiling::node(&Tuning::default()),
         }
     }
 

@@ -75,12 +75,16 @@ pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Ve
         Parties::default()
     });
     let mut gates = Vec::new();
+    // What a step holding a Message whole takes at each Location: the
+    // node's ceiling (`[tuning] whole_chunks`, else its byte budget).
+    let ceiling = crate::budget::Ceiling::node(&tree.tuning);
     for location in &tree.receive_locations_to_start {
         match ReceiveGate::of(location, &authenticators, &tree.parties) {
             Ok(mut gate) => match crate::sequence::received_at(tree, &location.name) {
                 Ok((port, points)) => {
                     gate.port = port;
                     gate.points = points;
+                    gate.ceiling = ceiling;
                     gates.push(gate);
                 }
                 Err(why) => problems.push(why),

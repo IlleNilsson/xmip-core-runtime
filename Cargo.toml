@@ -180,6 +180,12 @@ authenticate = { workspace = true, features = ["x509", "mint"] }
 # A Work Process the tests run is drawn in BPMN 2.0 and compiled here.
 process-bpmn = { workspace = true }
 route-party = { workspace = true }
+# And the content technology with one path language, so a test proves a
+# step reading a Message whole through a path meets its Location's ceiling
+# (tests/ledger/held_whole.rs; open problems 38 and 50).
+route_content = { workspace = true }
+path = { workspace = true }
+path_dot = { workspace = true }
 # The retry guard, handed to a test's node as a program hands it
 # (`linked::Linked::retry`), so a Send Port's `retry` is judged as
 # xmip-service judges it.

@@ -9,7 +9,9 @@
 //! established (ADR-0019 clauses 5 and 8) — and never its proof. A caller
 //! turned away before it handed over a Stream — a head past its bound,
 //! bytes that are not the protocol, a request its technology refused — is
-//! said by the address it called from (ADR-0018, amendment 2026-11-13).
+//! said by the address it called from (ADR-0018, amendment 2026-11-13). A
+//! Message above the ceiling a step holds it whole to is audited as a
+//! refusal too, with why in words (ADR-0018, amendment 2026-12-02).
 
 use std::collections::BTreeMap;
 
@@ -74,23 +76,25 @@ fn claimed(presented: &Presented) -> BTreeMap<String, String> {
 }
 
 impl Receiving {
-    /// Audit `carried` where a gate refused it with a claim in hand: the
-    /// Location, the reason and the claim (ADR-0013 clause 1).
+    /// Audit `carried` where a gate refused it with a claim in hand — the
+    /// Location, the reason and the claim (ADR-0013 clause 1) — or above
+    /// the ceiling a step holds a Message whole to, the Location and why.
     pub(super) fn audit_refused(&self, carried: &Carried) {
         let (Some(audit), Arrived::Refused { reason }) = (&self.audit, &carried.arrived) else {
             return;
         };
-        let Refused::Authentication(_, presented) = reason else {
-            return;
+        let (at, mut properties) = match reason {
+            Refused::Authentication(_, presented) => ("at authentication", claimed(presented)),
+            Refused::Ceiling(_) => ("above its ceiling", BTreeMap::new()),
+            _ => return,
         };
-        let mut properties = claimed(presented);
         properties.insert("location".to_string(), self.configured.name.clone());
         let _ = audit.record(
             "receive",
             ExecutionPhase::Finished,
             Severity::Warning,
             Some(&format!(
-                "the Receive Location '{}' refused a Stream at authentication: {reason}",
+                "the Receive Location '{}' refused a Stream {at}: {reason}",
                 self.configured.name
             )),
             properties,

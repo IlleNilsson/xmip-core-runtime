@@ -1,6 +1,6 @@
 //! How a `[tuning]` row is written in its declaration (`super::declared`):
 //! a duration or a count either direction reads, its default the constant
-//! beside the code it bounds.
+//! beside the code it bounds, or worked out where it is left out.
 
 use std::time::Duration;
 
@@ -35,6 +35,23 @@ pub(super) const fn count(
         name,
         kind: Kind::Integer { minimum, maximum },
         presence: Presence::Default(Fixed::Integer(as_integer(default))),
+        meaning,
+        applies: Applies::Both,
+    }
+}
+
+/// A count either direction reads, from `minimum` to `maximum`, that may be
+/// left out: its default is worked out from the rest of the node's tuning
+/// where it is, its meaning saying how.
+pub(super) const fn optional(
+    name: &'static str,
+    (minimum, maximum): (i64, i64),
+    meaning: &'static str,
+) -> Setting {
+    Setting {
+        name,
+        kind: Kind::Integer { minimum, maximum },
+        presence: Presence::Optional,
         meaning,
         applies: Applies::Both,
     }

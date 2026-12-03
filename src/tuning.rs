@@ -33,6 +33,7 @@
 //! work_scan = "1s"                            # work_step::WORK_SCAN
 //! failed_window = 100                         # send_step::FAILED_WINDOW
 //! send_chunks_per_thread = 16                 # budget::SEND_CHUNKS_PER_THREAD
+//! # whole_chunks, left out: the smaller byte budget (budget::Ceiling::node)
 //! stream_stall = "100ms"                      # stream_share::STREAM_STALL
 //! storage_timeout = "5s"                      # persist's client::TIMEOUT
 //! storage_pass_over = "5s"                    # persist's client::PASS_OVER
@@ -108,6 +109,9 @@ pub struct Tuning {
     pub work_scan: Duration,
     pub failed_window: usize,
     pub send_chunks_per_thread: usize,
+    /// The ceiling of one Message held whole, in chunks; `None` where the
+    /// node says none, and its byte budget is (`crate::budget::Ceiling`).
+    pub whole_chunks: Option<usize>,
     pub stream_stall: Duration,
     pub storage_timeout: Duration,
     pub storage_pass_over: Duration,
@@ -200,6 +204,9 @@ impl Tuning {
             work_scan: duration("work_scan"),
             failed_window: count("failed_window"),
             send_chunks_per_thread: count("send_chunks_per_thread"),
+            whole_chunks: read
+                .optional_integer("whole_chunks")
+                .and_then(|chunks| usize::try_from(chunks).ok()),
             stream_stall: duration("stream_stall"),
             storage_timeout: duration("storage_timeout"),
             storage_pass_over: duration("storage_pass_over"),
@@ -442,6 +449,7 @@ mod tests {
             ),
             (RECEIVE_CHUNKS_PER_THREAD, SEND_CHUNKS_PER_THREAD)
         );
+        assert_eq!(tuning.whole_chunks, None, "the byte budget's, worked out");
     }
 
     #[test]
@@ -461,9 +469,15 @@ mod tests {
              storage_unwaited = 64\noperate_act = \"250ms\"\nconnect_retransmit = \"300ms\"\n\
              connect_retransmissions = 0\nstorage_writer_kept = 32\nstorage_connections = 40\n\
              storage_handshakes = 4\nstorage_handshake = \"2s\"\nsync_connections = 12\n\
-             sync_handshakes = 3\n",
+             sync_handshakes = 3\nwhole_chunks = 7\n",
         )
         .expect("reads");
+        assert_eq!(tuning.whole_chunks, Some(7));
+        assert_eq!(
+            crate::budget::Ceiling::node(&tuning).bytes(),
+            7 * tuning.chunk() as u64,
+            "in chunks of the node's own"
+        );
         // What bounds the node's own Storage node's listener, and its sync
         // listener, against a peer that holds it up.
         assert_eq!(
@@ -570,10 +584,14 @@ mod tests {
             assert!(scans.contains(key), "{key}: {scans}");
         }
         // A connect that waits no time for an answer, or sends its SYN more
-        // often than any system's own setting allows.
+        // often than any system's own setting allows; a ceiling of nothing,
+        // or of more than a node's memory could hold of one Message.
         for (said, key) in [
             ("connect_retransmit = \"0s\"\n", "connect_retransmit"),
             ("connect_retransmissions = 9\n", "connect_retransmissions"),
+            ("whole_chunks = 0\n", "whole_chunks"),
+            ("whole_chunks = 1048577\n", "whole_chunks"),
+            ("whole_chunks = \"64MiB\"\n", "whole_chunks"),
         ] {
             let refused = read(said).expect_err("refused").join("\n");
             assert!(refused.contains(key), "{key}: {refused}");
@@ -657,6 +675,19 @@ mod tests {
         };
         assert_eq!(node(&text, first), Ok(0), "none kept: each read");
         assert_eq!(node(&text, second), Ok(1024));
+        // The ceiling of a Message held whole, the same way: the cluster's,
+        // the node's own winning, and the byte budget where neither says.
+        let ceiling = |text: &str, name: &str| {
+            let slice = configure::cluster::slice(text, name).expect("sliced");
+            let document = configure::parse_toml(&slice).expect("read");
+            Tuning::read(&document.tuning).map(|tuning| tuning.whole_chunks)
+        };
+        let whole = text
+            .replace("storage_writer_kept = 1024", "whole_chunks = 100")
+            .replace("storage_writer_kept = 0", "whole_chunks = 2");
+        assert_eq!(ceiling(&whole, first), Ok(Some(2)));
+        assert_eq!(ceiling(&whole, second), Ok(Some(100)));
+        assert_eq!(ceiling(&text, second), Ok(None), "the byte budget's");
         let unsaid = text.replace("storage_writer_kept", "storage_unwaited");
         assert_eq!(node(&unsaid, second), Ok(persist::storage::WRITER_KEPT));
         for out in ["68719476737", "-1", "\"many\""] {

@@ -48,15 +48,17 @@
 //! the send holds, by that, is held within the node's byte budget for sends
 //! (`crate::budget`), beside the Send pool's count of Messages: a send with
 //! no room waits for one, its claim renewed. Until 2026-10-19 each
-//! departure read its Message whole before its transport sent it.
+//! departure read its Message whole before its transport sent it. A
+//! transport that gathers takes a Message only up to the node's ceiling,
+//! `[tuning] whole_chunks`: above it the send fails in words, for good, and
+//! its Journey waits Failed for an operator's Retry or Dismiss (open problem
+//! 38; the owner, 2026-12-02: *Yes, go ahead*).
 
 use std::cell::Cell;
 use std::io::Read;
-use std::time::Duration;
 
 use authorize::{Action, Attempt, Decision, authorize};
 use context::IdentityFacts;
-use journey::Attempts;
 use route::Subscriber;
 use send::SendLevel;
 use transport::Outgoing;
@@ -66,6 +68,10 @@ use xcore::{Purpose, clock::between, spent::on_io};
 use crate::generation::ReceivedWork;
 use crate::message_path::Runtime;
 use crate::sending::{Destination, Port, Sending, Sends};
+
+mod progress;
+
+pub use progress::Progress;
 
 /// What waits until a departure's Message is durable in the Ledger, and
 /// why it could not be, in words.
@@ -113,54 +119,6 @@ impl Departed {
     #[must_use]
     pub const fn sent(&self) -> bool {
         matches!(self, Self::Sent { .. })
-    }
-}
-
-/// Where a Message's send stands at its Send Port, across passes: what
-/// the send step keeps between them, so a retry tries again where the last
-/// pass left off. Its active Location and tries are the Journey's
-/// `attempts`, written with every hand-on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Progress {
-    /// Sent: not tried again.
-    pub sent: bool,
-    /// The active Send Location, by its place in the Port's order.
-    pub location: usize,
-    /// How often the active Location has been tried.
-    pub tries: u32,
-    /// Every Location failed its tries: why, in words. Not tried again.
-    pub given_up: Option<String>,
-    /// Its backoff: how long its Port's guards asked it to wait after a try.
-    pub after: Option<Duration>,
-    /// The fence of the claim this pass is made under, handed to the far
-    /// end beside the deduplication key; zero where it is made under none.
-    pub fence: u64,
-}
-
-impl Progress {
-    /// Where a Journey's `attempts` in the Ledger left its send.
-    #[must_use]
-    pub fn of(attempts: Attempts) -> Self {
-        Self {
-            location: attempts.location as usize,
-            tries: attempts.tries,
-            ..Self::default()
-        }
-    }
-
-    /// The Journey's `attempts`, as this leaves them.
-    #[must_use]
-    pub fn attempts(&self) -> Attempts {
-        Attempts {
-            location: u32::try_from(self.location).unwrap_or(u32::MAX),
-            tries: self.tries,
-        }
-    }
-
-    /// Still to be tried, after its backoff.
-    #[must_use]
-    pub const fn waiting(&self) -> bool {
-        !self.sent && self.given_up.is_none()
     }
 }
 
@@ -299,15 +257,22 @@ fn depart_one(
     });
 
     // What the send holds, within the node's byte budget for sends: the
-    // whole Message where its transport gathers it, a chunk or two where it
-    // streams. A send with no room waits here for one.
+    // whole Message where its transport gathers it — refused in words above
+    // the node's ceiling, never held — a chunk or two where it streams. A
+    // send with no room waits here for one.
     let stream = &work.message.sections()[0].stream;
     let (id, length) = (stream.id(), stream.length());
     let gathered = sending.transport.sending().gathered();
-    let held = runtime
-        .budget
-        .sent
-        .hold(runtime.budget.send(length, gathered));
+    let held = match runtime.budget.hold_send(length, gathered) {
+        Ok(held) => held,
+        Err(over) => {
+            return Some(Departed::Failed {
+                to,
+                retryable: false,
+                detail: over.to_string(),
+            });
+        }
+    };
 
     // Seen by the far end only once what it is sent under — its Publication,
     // or its claim — is durable in the Ledger and its claim still this

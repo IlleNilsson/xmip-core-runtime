@@ -33,6 +33,17 @@
 //!
 //! Transformation is not here yet. What is here is the spine, and nothing in
 //! it is a placeholder: every step is the module that owns it.
+//!
+//! **A step that must hold the Message whole holds it only up to the
+//! Location's ceiling** (`ReceiveGate::ceiling`, the node's `[tuning]
+//! whole_chunks`, else its byte budget; the owner, 2026-12-02: *I thought
+//! we solved larger messages than available memory. Streams, read in chunks
+//! and storage*). The kept Stream is read whole to that and no further
+//! (`stream::Stream::whole_within`): routing through a path into its
+//! content, a message identifier reading its envelope — whichever first asks
+//! for it whole above the ceiling is refused, and the arrival with it, in
+//! words, before its sender is told; a Location with no such step takes a
+//! Message of any size, a chunk at a time.
 
 use authenticate::authenticate;
 use authorize::{Action, Attempt, authorize};
@@ -166,11 +177,15 @@ pub fn arrive(runtime: &Runtime<'_>, gate: &ReceiveGate, mut received: ReceivedS
     // -- The Stream into the Ledger, in chunks -----------------------------
     //
     // Only now, as the far end streams it: a refusal above reads and keeps
-    // nothing (`runtime-model.md` section 5). What follows holds it as kept.
+    // nothing (`runtime-model.md` section 5). What follows holds it as kept,
+    // and a step that must hold it whole holds it only up to the Location's
+    // ceiling: above it, the Stream is never read whole (`unreadable`).
     let stream_id = StreamId::new(runtime.ids.next_u128());
     let body = &mut received.body;
     let stream = match write_stream(runtime.storage.as_ref(), stream_id, body, runtime.chunk) {
-        Ok(kept) => kept.stream(runtime.storage, None),
+        Ok(kept) => kept
+            .stream(runtime.storage, None)
+            .whole_within(gate.ceiling.bytes()),
         Err(reason) => return Arrived::Failed { reason },
     };
 
@@ -204,17 +219,17 @@ pub fn arrive(runtime: &Runtime<'_>, gate: &ReceiveGate, mut received: ReceivedS
     let (facts, message) =
         match settle_message_identity(runtime, gate, transport_facts, message, &received, now) {
             Ok(settled) => settled,
-            Err(reason) => return unreadable(&kept).unwrap_or(Arrived::Refused { reason }),
+            Err(reason) => return unreadable(gate, &kept).unwrap_or(Arrived::Refused { reason }),
         };
 
     // Before the Journey, where ADR-0013 puts default promotion: a filter that
     // cannot be read refuses the Message rather than declining it.
     let promoted = match promoted(runtime, &message) {
         Ok(promoted) => promoted,
-        Err(reason) => return unreadable(&kept).unwrap_or(Arrived::Refused { reason }),
+        Err(reason) => return unreadable(gate, &kept).unwrap_or(Arrived::Refused { reason }),
     };
     // A gate that took a failed read for nothing still routes on nothing.
-    if let Some(failed) = unreadable(&kept) {
+    if let Some(failed) = unreadable(gate, &kept) {
         return failed;
     }
 
@@ -257,10 +272,19 @@ fn unchecked_claim(claim: &Presented) -> UncheckedClaim {
 /// bytes are refused, bare or prefixed (ADR-0046, amended 2026-09-24).
 /// The cycle failed, not refused, where the last read of the Stream whole
 /// failed: a gate that could not read the Ledger did not judge the Message,
-/// and the sender sends again (`Stream::unread`).
-fn unreadable(kept: &stream::Stream) -> Option<Arrived> {
-    kept.unread().map(|why| Arrived::Failed {
-        reason: why.to_string(),
+/// and the sender sends again (`Stream::unread`). Refused in words where a
+/// step that must hold it whole met it above the Location's ceiling, before
+/// its sender is told: it was never read whole (`crate::budget::Ceiling`;
+/// open problems 38 and 50).
+fn unreadable(gate: &ReceiveGate, kept: &stream::Stream) -> Option<Arrived> {
+    let why = kept.unread()?;
+    Some(match gate.ceiling.admits(kept.length()) {
+        Err(over) if why.is_too_large() => Arrived::Refused {
+            reason: Refused::Ceiling(over),
+        },
+        _ => Arrived::Failed {
+            reason: why.to_string(),
+        },
     })
 }
 

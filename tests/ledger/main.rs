@@ -60,6 +60,10 @@
 //! `untold.rs` a far end that could not be told, audited once per reason;
 //! `turned_away.rs` a caller past a bound turned away and audited while its
 //! Location serves the next, and a listener that cannot bind stopping it;
+//! `held_whole.rs` a Message above the ceiling a step holds it whole to
+//! refused in words before its sender is told, audited and never read
+//! whole, one where no step holds it whole taken, and a send that gathers
+//! one above it Failed in words;
 //! `audited.rs` a Publication's audit record carrying its Message and its
 //! Stream's bytes, verified when read (ADR-0070); `work_process.rs` a Work
 //! Process's Instances correlated, batched and finished after a kill;
@@ -107,6 +111,7 @@ mod fenced;
 mod group_correlation;
 mod halts_at_publication;
 mod held;
+mod held_whole;
 mod killed;
 mod loopback;
 mod message_act;

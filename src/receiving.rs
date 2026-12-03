@@ -314,6 +314,8 @@ impl Receiving {
                     ticket,
                     acknowledgement: Some(acknowledgement),
                 };
+                // Never refused: the bytes carries hold answer to one carry
+                // at least, and it goes alone where it is more than them all.
                 let bytes = runtime.budget.received.hold(runtime.budget.carry());
                 let carried = carry(runtime, pickup, &self.gate, received);
                 drop(bytes);
