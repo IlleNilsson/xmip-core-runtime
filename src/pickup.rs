@@ -50,7 +50,9 @@ use xaudit::program_audit::ProgramAudit;
 use xcore::wake::Wake;
 use xcore::{Clock, ExecutionPhase, Severity, SystemClock};
 
+use crate::budget::Ceiling;
 use crate::configured_subscription::ConfiguredSubscription;
+use crate::tuning::Tuning;
 
 mod holding;
 mod released;
@@ -78,6 +80,10 @@ pub struct Pickup {
     /// What a queue that could not be read waits [`AGAIN`] on (ADR-0068,
     /// amendment 2026-11-15).
     clock: Arc<dyn Clock>,
+    /// The node's ceiling: a Message over it a Replay routes only to a
+    /// destination that takes large Messages, as its arrival did (open
+    /// problem 256).
+    ceiling: Ceiling,
 }
 
 /// Every node's pickup in this process.
@@ -110,6 +116,7 @@ impl Pickup {
             Some(configured),
             storage,
             (audit, Arc::new(SystemClock)),
+            Ceiling::node(&Tuning::default()),
         )
     }
 
@@ -117,7 +124,8 @@ impl Pickup {
     /// `configured` names the Subscriptions it routes by, and
     /// [`Pickup::routing_none`]'s where it routes by none; a queue read
     /// again waits [`AGAIN`] on `clock`, the node's (ADR-0068, amendment
-    /// 2026-11-15).
+    /// 2026-11-15); a Replay routes a Message over `ceiling`, the node's,
+    /// only to a destination that takes large Messages.
     ///
     /// # Errors
     /// As [`Pickup::open`].
@@ -126,10 +134,11 @@ impl Pickup {
         configured: Option<Vec<ConfiguredSubscription>>,
         storage: Arc<dyn XmipStorage>,
         (audit, clock): (Option<ProgramAudit>, Arc<dyn Clock>),
+        ceiling: Ceiling,
     ) -> Result<Arc<Self>, String> {
         let routes = configured.is_some();
         let configured = configured.unwrap_or_default();
-        Self::opening(node, configured, storage, (audit, clock), routes)
+        Self::opening(node, configured, storage, (audit, clock, ceiling), routes)
     }
 
     /// The pickup of a node at `node` that routes by no Subscription: one
@@ -145,14 +154,20 @@ impl Pickup {
         storage: Arc<dyn XmipStorage>,
         audit: Option<ProgramAudit>,
     ) -> Result<Arc<Self>, String> {
-        Self::timed_by(node, None, storage, (audit, Arc::new(SystemClock)))
+        Self::timed_by(
+            node,
+            None,
+            storage,
+            (audit, Arc::new(SystemClock)),
+            Ceiling::node(&Tuning::default()),
+        )
     }
 
     fn opening(
         node: &str,
         configured: Vec<ConfiguredSubscription>,
         storage: Arc<dyn XmipStorage>,
-        (audit, clock): (Option<ProgramAudit>, Arc<dyn Clock>),
+        (audit, clock, ceiling): (Option<ProgramAudit>, Arc<dyn Clock>, Ceiling),
         routes: bool,
     ) -> Result<Arc<Self>, String> {
         let now = now_unix_nanos();
@@ -196,6 +211,7 @@ impl Pickup {
             state: Mutex::new(State { entries }),
             wake: Wake::new(),
             clock,
+            ceiling,
         });
         REGISTERED.register(&pickup);
         Ok(pickup)
@@ -473,6 +489,7 @@ mod tests {
             Some(configured),
             Arc::clone(&storage),
             (None, handed),
+            Ceiling::node(&Tuning::default()),
         )
         .expect("opened");
         pickup.act("orders", Act::Pause, "ilian").expect("paused");

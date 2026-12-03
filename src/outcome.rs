@@ -61,10 +61,12 @@ pub enum Refused {
     /// cannot be read: bytes where text is compared, or a prefix no loaded
     /// route technology provides (ADR-0046, amended 2026-09-24).
     Promotion(SourceError),
-    /// Verified and permitted, and above the ceiling its Receive Location
-    /// holds a Message whole to, where a step must hold it whole: never read
-    /// whole, its sender refused and so still answering for it (open
-    /// problems 38 and 50; the owner, 2026-12-02).
+    /// Verified and permitted, and above its Receive Location's ceiling: a
+    /// large Message at a Location that takes none, read no further than
+    /// its ceiling and a byte (open problem 256), or one a step must hold
+    /// whole at a Location that takes them (open problems 38 and 50). Never
+    /// read whole, its sender refused and so still answering for it (the
+    /// owner, 2026-12-02).
     Ceiling(Over),
 }
 

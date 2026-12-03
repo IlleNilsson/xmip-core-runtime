@@ -32,6 +32,13 @@
 //! none stays durable and unclaimed in its queue, read again the moment a
 //! place frees.
 //!
+//! **Large Messages have places of their own** (open problem 256). A Send
+//! Port that takes large Messages sends every Message of its in the node's
+//! large lane: `[tuning] large_threads` places beside the pool's own, its
+//! bytes held from the lane's budget, so a large Message never takes a
+//! place a small one waits for, nor waits behind them
+//! (`crate::budget::Lane`).
+//!
 //! **A retry waiting for its backoff holds nothing** (the owner,
 //! 2026-10-16; open problem 43). Its hand-on keeps its due time at its
 //! place in its queue, on Xmip Storage's clock, and releases its claim and
@@ -122,6 +129,7 @@ use xcore::spent::Spent;
 use xcore::wake::Wake;
 use xcore::{Clock, IdGenerator, JourneyId};
 
+use crate::budget::Lane;
 use crate::departure::Progress;
 use crate::generation::ReceivedWork;
 use crate::outcome::Measured;
@@ -152,7 +160,7 @@ mod settles;
 mod steps;
 mod under_claim;
 
-use admission::Owned;
+use admission::{Owned, Places};
 pub use dispatch::dispatch;
 pub use failed::FailedPage;
 pub use figures::{FAILED_WINDOW, FailedMessage, PortFigures};
@@ -190,6 +198,9 @@ pub struct Departure {
     pub work: ReceivedWork,
     pub facts: IdentityFacts,
     pub to: Subscriber,
+    /// The lane it is sent in, its Send Port's (`crate::sending::Sends::lane`):
+    /// the place it holds in the Send pool is that lane's.
+    pub lane: Lane,
     pub queue: u128,
     pub claim: Claim,
     pub progress: Progress,
@@ -241,10 +252,11 @@ impl Departure {
 pub struct LinedUp {
     /// Each Message lined up, by its Journey, and the queue it waits in.
     pub queued: Vec<(JourneyId, u128)>,
-    /// The claimed ones, by Journey: where each leads and its queue.
-    claimed: Vec<(JourneyId, Subscriber, u128, Claim)>,
-    /// The places in the Send pool admitted for them.
-    admitted: usize,
+    /// The claimed ones, by Journey: where each leads, its queue, its claim
+    /// and the lane it is sent in.
+    claimed: Vec<(JourneyId, Subscriber, u128, Claim, Lane)>,
+    /// The places in the Send pool admitted for them, in each lane.
+    admitted: Places,
     /// When it was lined up, before its Publication was asked, on the
     /// step's Clock: what its claims are surely held a lease from.
     asked: Option<i128>,
@@ -278,7 +290,7 @@ impl LinedUp {
     pub fn claims(&self) -> Vec<Claim> {
         self.claimed
             .iter()
-            .map(|(.., claim)| claim.clone())
+            .map(|(_, _, _, claim, _)| claim.clone())
             .collect()
     }
 }
@@ -294,7 +306,11 @@ pub struct SendStep {
     /// The oldest failed Messages of each Send Port it keeps and publishes:
     /// `[tuning] failed_window`.
     window: usize,
+    /// The Send pool's bounds: its small lane's places.
     limits: Limits,
+    /// Its large lane's places, beside the pool's own: `[tuning]
+    /// large_threads`.
+    large: usize,
     audit: Option<ProgramAudit>,
     state: Mutex<State>,
     wake: Wake,
@@ -320,11 +336,12 @@ struct State {
     /// many wait, as `xmip-core-schedule` decides ([`schedule::due::Due`]).
     due: HashMap<u128, schedule::due::Due>,
     owned: HashMap<JourneyId, Owned>,
-    /// Places in the Send pool admitted for Messages not yet owned.
-    admitted: usize,
-    /// Found unclaimed by a scan, each under a place admitted, being
-    /// claimed on a send thread.
-    taking: HashSet<JourneyId>,
+    /// Places in the Send pool admitted for Messages not yet owned, in
+    /// each lane.
+    admitted: Places,
+    /// Found unclaimed by a scan, each under a place admitted in its lane,
+    /// being claimed on a send thread.
+    taking: HashMap<JourneyId, Lane>,
     /// Queues holding Messages the pool had no room for, read again once a
     /// place frees.
     starved: Vec<u128>,
@@ -401,6 +418,7 @@ impl SendStep {
             scan: tuning.send_scan,
             window: tuning.failed_window,
             limits: tuning.send(),
+            large: tuning.large_threads,
             audit,
             state: Mutex::new(State::default()),
             wake: Wake::new(),
@@ -435,7 +453,8 @@ impl SendStep {
     /// queue, beside it the identity it arrived with in its one form
     /// ([`LinedUp::holds`]); and those this node sends, on a Send Port that
     /// is not Sequential, claimed by it in the same write, minted by `ids` —
-    /// as many as the Send pool admits; the rest wait unclaimed for room.
+    /// as many as the Send pool admits in each one's lane; the rest wait
+    /// unclaimed for room.
     #[must_use]
     pub fn line_up(
         &self,
@@ -444,19 +463,26 @@ impl SendStep {
         ids: &dyn IdGenerator,
     ) -> LinedUp {
         let sent_here = |to: &Subscriber| sends.serves(to) && !sequential(sends, to);
-        let wanted = departing.iter().filter(|(_, to)| sent_here(to)).count();
+        let lanes: Vec<Option<Lane>> = departing
+            .iter()
+            .map(|(_, to)| sent_here(to).then(|| sends.lane(to)))
+            .collect();
+        let mut wanted = Places::default();
+        for lane in lanes.iter().flatten() {
+            wanted.add(*lane, 1);
+        }
         let mut lined = LinedUp {
-            admitted: self.admit(wanted),
+            admitted: self.admit_each(wanted),
             asked: Some(self.clock.monotonic_nanos()),
             ..LinedUp::default()
         };
         let mut places = lined.admitted;
-        for (journey, to) in departing {
+        for ((journey, to), lane) in departing.iter().zip(lanes) {
             let queue = self.queue(to);
             let journey = journey.journey_id();
             lined.queued.push((journey, queue));
-            if places > 0 && sent_here(to) {
-                places -= 1;
+            if let Some(lane) = lane.filter(|lane| places.of(*lane) > 0) {
+                places.take(lane, 1);
                 let claim = Claim {
                     journey,
                     holder: self.node.clone(),
@@ -464,7 +490,9 @@ impl SendStep {
                     until_unix_nanos: 0,
                     fence: 0,
                 };
-                lined.claimed.push((journey, (*to).clone(), queue, claim));
+                lined
+                    .claimed
+                    .push((journey, (*to).clone(), queue, claim, lane));
             }
         }
         lined
@@ -490,8 +518,8 @@ impl SendStep {
         // The Message's account, which the carrying thread works for.
         let spent = xcore::spent::current();
         let mut state = self.lock();
-        state.admitted = state.admitted.saturating_sub(lined.admitted);
-        for (id, to, queue, claim) in lined.claimed {
+        state.admitted.less(lined.admitted);
+        for (id, to, queue, claim, lane) in lined.claimed {
             let Some(journey) = journeys.iter().find(|j| j.journey_id() == id) else {
                 continue;
             };
@@ -502,6 +530,7 @@ impl SendStep {
                 },
                 facts: facts.clone(),
                 to,
+                lane,
                 queue,
                 claim,
                 progress: Progress::of(journey.attempts),

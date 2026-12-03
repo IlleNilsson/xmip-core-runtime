@@ -14,9 +14,10 @@ use transport::{Guard, Pinned};
 use xcore::{Clock, SystemClock};
 
 use super::activation::Attempt;
+use super::publication::Started;
 use super::serving::Served;
 use super::{Refusal, Running, certificate_standing, origin, publication};
-use crate::budget::NodeBudget;
+use crate::budget::{Ceiling, NodeBudget};
 use crate::configured_subscription::ConfiguredSubscription;
 use crate::execution_tree::{ExecutionTree, build_execution_tree};
 use crate::host::{self, HostService};
@@ -119,7 +120,8 @@ impl Running {
         let scope = publication::location(&tree.service.cluster_name, &tree.service.node_name);
         let routes = routes(&receiving, &tree);
         let configured = routes.then(|| ConfiguredSubscription::of(&applications, &files));
-        let pickup = picked_up(&scope, configured, (&storage, &linked), &clock)?;
+        let ceiling = Ceiling::node(&tree.tuning);
+        let pickup = picked_up(&scope, configured, (&storage, &linked), (&clock, ceiling))?;
         accepted_only(&mut linked, &receiving);
         let locations = locations(&receiving, &sends, &tree);
         let not_started = tree.not_started();
@@ -329,15 +331,16 @@ fn routes(receiving: &[Receiving], tree: &ExecutionTree) -> bool {
 
 /// The node's Subscriptions as an operator pauses them: `configured` where
 /// it routes, none where it does not ([`Pickup::routing_none`]); a queue
-/// read again waits on `clock`.
+/// read again waits on `clock`; a Replay weighs a Message by `ceiling`.
 fn picked_up(
     scope: &str,
     configured: Option<Vec<ConfiguredSubscription>>,
     (storage, linked): (&Reached, &Linked),
-    clock: &Arc<dyn Clock>,
+    (clock, ceiling): (&Arc<dyn Clock>, Ceiling),
 ) -> Result<Arc<Pickup>, Refusal> {
     let (storage, audit) = (Arc::clone(storage.storage()), linked.audit.clone());
-    Pickup::timed_by(scope, configured, storage, (audit, Arc::clone(clock)))
+    let timed = (audit, Arc::clone(clock));
+    Pickup::timed_by(scope, configured, storage, timed, ceiling)
         .map_err(|problem| Refusal::at(StartupPhase::AcceptWork, vec![problem]))
 }
 
@@ -355,18 +358,14 @@ fn accepted_only(linked: &mut Linked, receiving: &[Receiving]) {
         .retain(|authenticator| accepted.contains(authenticator.mechanism().name()));
 }
 
-/// Every Location the node started: its stage, where it is published
-/// beneath that stage (`ExecutionTree::beneath`), and its configuration.
-fn locations(
-    receiving: &[Receiving],
-    sends: &Sends,
-    tree: &ExecutionTree,
-) -> Vec<(Stage, String, ConfiguredLocation)> {
+/// Every Location the node started, as [`Started`] says.
+fn locations(receiving: &[Receiving], sends: &Sends, tree: &ExecutionTree) -> Vec<Started> {
     let at = |stage: Stage, configured: &ConfiguredLocation| {
         (
             stage,
             tree.beneath(stage, &configured.name),
             configured.clone(),
+            tree.lane(stage, &configured.name),
         )
     };
     receiving

@@ -35,7 +35,7 @@ pub fn dispatch<'scope, 'env>(
     // The claims of what it sends renewed first: a Publication claims as
     // soon as the node receives, whatever this thread does meanwhile.
     scope.spawn(move || step.renewing());
-    let pool = Pool::new(scope, step.limits);
+    let pool = Pool::new(scope, step.pool());
     let served: Vec<(Subscriber, u128)> = runtime
         .sends
         .served()
@@ -97,7 +97,7 @@ pub fn dispatch<'scope, 'env>(
             }
             // No room: read again the moment a place frees, not at the
             // next scan.
-            if step.room() == 0 {
+            if step.room(runtime.sends.lane(to)) == 0 {
                 step.starve(*queue);
                 continue;
             }

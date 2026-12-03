@@ -256,14 +256,16 @@ fn depart_one(
             .map(|identity| identity.value.clone())
     });
 
-    // What the send holds, within the node's byte budget for sends: the
-    // whole Message where its transport gathers it — refused in words above
-    // the node's ceiling, never held — a chunk or two where it streams. A
-    // send with no room waits here for one.
+    // What the send holds, within its lane's byte budget for sends — the
+    // large lane's where its Send Port takes large Messages (open problem
+    // 256): the whole Message where its transport gathers it — refused in
+    // words above the node's ceiling, never held — a chunk or two where it
+    // streams. A send with no room waits here for one.
     let stream = &work.message.sections()[0].stream;
     let (id, length) = (stream.id(), stream.length());
     let gathered = sending.transport.sending().gathered();
-    let held = match runtime.budget.hold_send(length, gathered) {
+    let lane = runtime.sends.lane(&to);
+    let held = match runtime.budget.hold_send(lane, length, gathered) {
         Ok(held) => held,
         Err(over) => {
             return Some(Departed::Failed {

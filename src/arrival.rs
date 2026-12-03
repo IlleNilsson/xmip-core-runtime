@@ -39,11 +39,23 @@
 //! whole_chunks`, else its byte budget; the owner, 2026-12-02: *I thought
 //! we solved larger messages than available memory. Streams, read in chunks
 //! and storage*). The kept Stream is read whole to that and no further
-//! (`stream::Stream::whole_within`): routing through a path into its
-//! content, a message identifier reading its envelope — whichever first asks
-//! for it whole above the ceiling is refused, and the arrival with it, in
-//! words, before its sender is told; a Location with no such step takes a
-//! Message of any size, a chunk at a time.
+//! (`stream::Stream::whole_within`): a message identifier reading its
+//! envelope that asks for it whole above the ceiling is refused, and the
+//! arrival with it, in words, before its sender is told.
+//!
+//! **A Message over the ceiling is large, and only a Location that takes
+//! large Messages takes one** (open problem 256; the owner, 2026-12-02:
+//! *What if we would have a switch, like Allow Large Message. Such a switch
+//! would allow large messages*). A Location that takes none reads no more
+//! of one than its ceiling and a byte, leaves the rest unread and refuses
+//! it in words before its sender is told, whatever its steps; one
+//! that takes them keeps it whole, a chunk at a time, the ceiling lifted
+//! for it. Routing reads of it only what it carries beside its content: a
+//! path into its content is left unread, and why
+//! (`route::Gathering::promote_large`), so a Subscription naming one
+//! declines it in those words; and it is sent only to a destination that
+//! takes large Messages ([`Runtime::route`]). Matched by nothing, it is a
+//! Dead Message saying why.
 
 use authenticate::authenticate;
 use authorize::{Action, Attempt, authorize};
@@ -52,18 +64,19 @@ use identify::{IdentifyError, Presented, StreamArrival, identify_message, identi
 use journey::{Journey, JourneyMessageRef};
 use message::{Message, MessageSection};
 use receive::ReceivedStream;
-use route::{Dispatch, Promoted, publish};
+use route::{Dispatch, Promoted};
 use xcore::{JourneyId, Layer, MessageId, SectionId, StreamId, mechanism};
 
 use crate::generation::ReceivedWork;
-use crate::ledger::write_stream;
 use crate::message_path::Runtime;
 use crate::outcome::{Arrived, Refused};
 use crate::receiving::ReceiveGate;
 
 mod identity_context;
+mod kept;
 
 use identity_context::promote_identity;
+use kept::{keep, unreadable};
 
 /// Drive one arrival from bytes to a dispatch.
 ///
@@ -179,14 +192,12 @@ pub fn arrive(runtime: &Runtime<'_>, gate: &ReceiveGate, mut received: ReceivedS
     // Only now, as the far end streams it: a refusal above reads and keeps
     // nothing (`runtime-model.md` section 5). What follows holds it as kept,
     // and a step that must hold it whole holds it only up to the Location's
-    // ceiling: above it, the Stream is never read whole (`unreadable`).
+    // ceiling: above it, the Stream is never read whole (`unreadable`), and
+    // a Location that takes no large Messages reads no further (`keep`).
     let stream_id = StreamId::new(runtime.ids.next_u128());
-    let body = &mut received.body;
-    let stream = match write_stream(runtime.storage.as_ref(), stream_id, body, runtime.chunk) {
-        Ok(kept) => kept
-            .stream(runtime.storage, None)
-            .whole_within(gate.ceiling.bytes()),
-        Err(reason) => return Arrived::Failed { reason },
+    let (stream, length) = match keep(runtime, gate, (stream_id, &mut received.body)) {
+        Ok(kept) => kept,
+        Err(arrived) => return *arrived,
     };
 
     // -- Message creation and default promotion ----------------------------
@@ -223,8 +234,11 @@ pub fn arrive(runtime: &Runtime<'_>, gate: &ReceiveGate, mut received: ReceivedS
         };
 
     // Before the Journey, where ADR-0013 puts default promotion: a filter that
-    // cannot be read refuses the Message rather than declining it.
-    let promoted = match promoted(runtime, &message) {
+    // cannot be read refuses the Message rather than declining it. A large
+    // Message, over the ceiling at a Location that takes them, is never read
+    // whole: what only a whole read gives is left unread, and why.
+    let large_message = length > gate.ceiling.bytes();
+    let promoted = match promoted(runtime, &message, large_message) {
         Ok(promoted) => promoted,
         Err(reason) => return unreadable(gate, &kept).unwrap_or(Arrived::Refused { reason }),
     };
@@ -242,7 +256,7 @@ pub fn arrive(runtime: &Runtime<'_>, gate: &ReceiveGate, mut received: ReceivedS
         });
 
     let work = ReceivedWork { journey, message };
-    let routing = publish(&promoted, runtime.subscriptions);
+    let routing = runtime.route(&promoted, length);
 
     match routing.dispatch() {
         Dispatch::Routed(_) => Arrived::Routed {
@@ -269,30 +283,17 @@ fn unchecked_claim(claim: &Presented) -> UncheckedClaim {
 /// What routing reads: every name the Subscriptions' filters use, compiled
 /// once when the Runtime was built (`Runtime::gathering`) and read here
 /// through the route technology its prefix names. A `Null` is absent and
-/// bytes are refused, bare or prefixed (ADR-0046, amended 2026-09-24).
-/// The cycle failed, not refused, where the last read of the Stream whole
-/// failed: a gate that could not read the Ledger did not judge the Message,
-/// and the sender sends again (`Stream::unread`). Refused in words where a
-/// step that must hold it whole met it above the Location's ceiling, before
-/// its sender is told: it was never read whole (`crate::budget::Ceiling`;
-/// open problems 38 and 50).
-fn unreadable(gate: &ReceiveGate, kept: &stream::Stream) -> Option<Arrived> {
-    let why = kept.unread()?;
-    Some(match gate.ceiling.admits(kept.length()) {
-        Err(over) if why.is_too_large() => Arrived::Refused {
-            reason: Refused::Ceiling(over),
-        },
-        _ => Arrived::Failed {
-            reason: why.to_string(),
-        },
-    })
-}
-
-fn promoted(runtime: &Runtime<'_>, message: &Message) -> Result<Promoted, Refused> {
-    runtime
-        .gathering
-        .promote(message)
-        .map_err(Refused::Promotion)
+/// bytes are refused, bare or prefixed (ADR-0046, amended 2026-09-24). Of a
+/// `large` Message, nothing that would hold its content whole is read
+/// (`route::Gathering::promote_large`; open problem 256).
+fn promoted(runtime: &Runtime<'_>, message: &Message, large: bool) -> Result<Promoted, Refused> {
+    let gathering = runtime.gathering;
+    if large {
+        gathering.promote_large(message)
+    } else {
+        gathering.promote(message)
+    }
+    .map_err(Refused::Promotion)
 }
 
 /// The second pass of the three gates, over the Message this time.
@@ -415,8 +416,9 @@ mod tests {
     use identify::{MessageIdentifier, TransportIdentifier};
     use message::MessageTreatment;
     use party::{Identity, Party, PartyKind};
-    use route::{Gathering, Subscriber, Subscription};
+    use route::{Gathering, Subscriber, Subscription, publish};
     use send::{SendChain, SendLevel};
+    use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
     use transport::{Arrived as Delivered, Directions, Transport, TransportError};
     use xcore::{Clock, Established, IdGenerator, Mechanism, PartyId};
@@ -934,6 +936,96 @@ filter = "xmip.party = '{party}'"
             ("k-123", Layer::Transport)
         );
         assert_eq!(presented.established, Established::Passed);
+    }
+
+    /// A body of `left` bytes, counting what is read of it.
+    struct Counting {
+        left: u64,
+        read: std::sync::Arc<AtomicU64>,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let taken = out
+                .len()
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            out[..taken].fill(b'x');
+            let counted = u64::try_from(taken).unwrap_or(u64::MAX);
+            self.left -= counted;
+            self.read.fetch_add(counted, Ordering::Relaxed);
+            Ok(taken)
+        }
+    }
+
+    /// A Location that takes no large Messages reads no more of one than
+    /// its ceiling and a byte and refuses it, the rest unread; one that
+    /// takes them keeps it whole, the ceiling lifted for it (open problem
+    /// 256).
+    #[test]
+    fn a_location_taking_no_large_messages_reads_no_more_of_one_than_its_ceiling_and_a_byte() {
+        use crate::budget::{Ceiling, Lane};
+        let ids = Counter::default();
+        let proves = Always(mechanism::mutual_tls(), Verified::Proven);
+        let authenticators: [&dyn Authenticator; 1] = [&proves];
+        let parties = registry();
+        let allow = Open;
+        let open: [&dyn Authorizer; 1] = [&allow];
+        let clock = Fixed(NOW);
+        let sends = sends(Recording::ok());
+        let subscriptions = subscribed_to_party_x();
+        let runtime = runtime(
+            &ids,
+            &authenticators,
+            &parties,
+            &subscriptions,
+            &sends,
+            &open,
+            &clock,
+        );
+        let read = std::sync::Arc::new(AtomicU64::new(0));
+        let arriving = |left: u64| {
+            read.store(0, Ordering::Relaxed);
+            let body = Counting {
+                left,
+                read: std::sync::Arc::clone(&read),
+            };
+            ReceivedStream::new(body, "https://xmip.example/in/party-x").presenting(
+                Presented::passed(mechanism::mutual_tls(), "CN=party-x.example"),
+            )
+        };
+        let small = ReceiveGate {
+            ceiling: Ceiling::of(64),
+            ..location()
+        };
+
+        let refused = arrive(&runtime, &small, arriving(10_000));
+        let Arrived::Refused {
+            reason: Refused::Ceiling(over),
+        } = &refused
+        else {
+            panic!("refused for its size: {refused:?}");
+        };
+        assert_eq!(
+            over.to_string(),
+            "a Message over the 64 bytes the Receive Location 'party-x' takes: it takes no large \
+             Messages (allow_large_message; [tuning] whole_chunks)"
+        );
+        assert_eq!(read.load(Ordering::Relaxed), 65, "the rest left unread");
+        assert!(
+            matches!(
+                arrive(&runtime, &small, arriving(64)),
+                Arrived::Routed { .. }
+            ),
+            "at its ceiling, taken"
+        );
+
+        let large = ReceiveGate {
+            lane: Lane::Large,
+            ..small
+        };
+        let taken = arrive(&runtime, &large, arriving(10_000));
+        assert!(matches!(taken, Arrived::Routed { .. }), "{taken:?}");
+        assert_eq!(read.load(Ordering::Relaxed), 10_000, "kept whole");
     }
 
     #[test]
@@ -1700,7 +1792,7 @@ filter = "xmip.party = '{party}'"
         let nowhere = Sends::default();
         let on_bytes = subscribed_on(filter("exists Blob"));
         let reading = runtime(&ids, &[], &parties, &on_bytes, &nowhere, &[], &clock);
-        let Err(Refused::Promotion(error)) = promoted(&reading, &message) else {
+        let Err(Refused::Promotion(error)) = promoted(&reading, &message, false) else {
             panic!("bytes under a bare name are refused");
         };
         assert_eq!(error.technology, "context");
@@ -1708,7 +1800,7 @@ filter = "xmip.party = '{party}'"
 
         let on_null = subscribed_on(filter("exists Note"));
         let reading = runtime(&ids, &[], &parties, &on_null, &nowhere, &[], &clock);
-        let set = promoted(&reading, &message).expect("a Null is readable");
+        let set = promoted(&reading, &message, false).expect("a Null is readable");
         assert_eq!(set.get("Note"), None);
         assert_eq!(publish(&set, &on_null).dispatch(), Dispatch::Unroutable);
     }

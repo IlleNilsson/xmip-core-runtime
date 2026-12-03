@@ -1,0 +1,74 @@
+//! The Stream a Receive Location takes, kept in the Ledger within its
+//! ceiling (`runtime-model.md` section 3, *Nothing above the ceiling is
+//! held whole*; open problems 38, 50 and 256): written a chunk at a time as
+//! the far end streams it, read no further than the ceiling and a byte at a
+//! Location that takes no large Messages, and never read whole above it.
+
+use std::io::Read;
+
+use xcore::StreamId;
+
+use crate::ledger::write_stream;
+use crate::message_path::Runtime;
+use crate::outcome::{Arrived, Refused};
+use crate::receiving::ReceiveGate;
+
+/// `body` written into the Ledger as the Stream `id`, in chunks, as the far
+/// end streams it: the Stream kept, held whole by a step that must only up
+/// to the Location's ceiling, and its length. A Location that takes no
+/// large Messages reads no more of one than its ceiling and a byte, enough
+/// to know it is over, and refuses it in words before its sender is told;
+/// the rest is left unread, as every gate before it leaves what it
+/// refuses, so no sender holds the node reading what it will never keep.
+///
+/// # Errors
+/// The arrival: failed where the Stream could not be read or kept,
+/// refused where it is a large Message at a Location that takes none.
+pub(super) fn keep(
+    runtime: &Runtime<'_>,
+    gate: &ReceiveGate,
+    (id, body): (StreamId, &mut dyn Read),
+) -> Result<(stream::Stream, u64), Box<Arrived>> {
+    let large = gate.lane.large();
+    let most = if large {
+        u64::MAX
+    } else {
+        gate.ceiling.bytes().saturating_add(1)
+    };
+    let ledgered = write_stream(
+        runtime.storage.as_ref(),
+        id,
+        &mut body.take(most),
+        runtime.chunk,
+    )
+    .map_err(|reason| Box::new(Arrived::Failed { reason }))?;
+    let length = ledgered.length;
+    if !large && length > gate.ceiling.bytes() {
+        let taker = format!("the Receive Location '{}'", gate.location);
+        return Err(Box::new(Arrived::Refused {
+            reason: Refused::Ceiling(gate.ceiling.refused_by(&taker)),
+        }));
+    }
+    let stream = ledgered
+        .stream(runtime.storage, None)
+        .whole_within(gate.ceiling.bytes());
+    Ok((stream, length))
+}
+
+/// The cycle failed, not refused, where the last read of the Stream whole
+/// failed: a gate that could not read the Ledger did not judge the Message,
+/// and the sender sends again (`Stream::unread`). Refused in words where a
+/// step that must hold it whole met it above the Location's ceiling, before
+/// its sender is told: it was never read whole (`crate::budget::Ceiling`;
+/// open problems 38 and 50).
+pub(super) fn unreadable(gate: &ReceiveGate, kept: &stream::Stream) -> Option<Arrived> {
+    let why = kept.unread()?;
+    Some(match gate.ceiling.admits(kept.length()) {
+        Err(over) if why.is_too_large() => Arrived::Refused {
+            reason: Refused::Ceiling(over),
+        },
+        _ => Arrived::Failed {
+            reason: why.to_string(),
+        },
+    })
+}

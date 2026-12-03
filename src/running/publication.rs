@@ -90,10 +90,13 @@ use std::collections::BTreeMap;
 use super::Running;
 
 mod drawn;
+mod staged;
 mod stopped;
 
 use crate::{capability_registry::Load, pickup::PUBLISHED, send_step::PortFigures};
 use drawn::{Seen, counts, drawn};
+pub(crate) use staged::Started;
+use staged::{not_started_records, stage_records};
 pub use stopped::stopped;
 
 /// The file a node's program writes its publication to, in the node's data
@@ -247,7 +250,7 @@ impl Running {
         let transports: Vec<(String, String)> = self
             .locations
             .iter()
-            .map(|(_, beneath, configured)| {
+            .map(|(_, beneath, configured, _)| {
                 let endpoint = beneath.split('/').next().unwrap_or(beneath);
                 (endpoint.to_string(), configured.scheme())
             })
@@ -285,86 +288,6 @@ impl Running {
     }
 }
 
-/// The record of each Location the node started, at
-/// `<node>/<stage>/<Location>` — Fine while it serves, Done with why once
-/// it stopped, as `failures` says — and of each Send Port it sends, at
-/// `<node>/send/<Port>`, with what `figures` counted there. A Send Port is
-/// named apart from its Send Locations, so its figures are published at its
-/// own scope however many Locations it has; one that shares its name with
-/// a Send Location adds to that Location's record. Until 2026-10-05 the
-/// figures were looked up by each Send Location's name, so a Port of
-/// several Locations had none published.
-///
-/// **A Port with failed Messages waiting in its queue now is Done** —
-/// blocked or failed, the pain an operator's Retry or Dismiss solves — and
-/// one whose sequence is blocked behind them the most severe; what failed
-/// before and was acted on since is history in its figures and leaves it
-/// Fine. Until 2026-10-06 a Port was Fine whatever waited in its queue, so
-/// a surface's list of what needs attention left it out. **A Port with a
-/// claim whose renewal Xmip Storage has not answered is Done** from the
-/// first, its evidence naming Xmip Storage, how many and since when — the
-/// owner, 2026-10-06: *Storage is not here is a flat-out error*. Its sends
-/// go on only while each claim surely holds, a lease from its last
-/// confirmation, and stop once it may not (`crate::send_step`); that window
-/// bounds attempts and softens nothing. Until 2026-10-06 it was Stressed.
-/// **A Port whose queue Xmip Storage does not answer a read of is Done**
-/// too, its evidence saying since when and Xmip Storage's answer: what
-/// waits in it cannot be found, so nothing says it is empty. Until
-/// 2026-10-08 a failed read left such a Port Fine.
-fn stage_records(
-    node: &str,
-    locations: &[(Stage, String, configure::ConfiguredLocation)],
-    failures: &[(String, String)],
-    figures: &BTreeMap<String, PortFigures>,
-) -> Vec<StageRecord> {
-    let fine = (Health::Fine, severity(Health::Fine));
-    let mut records: Vec<StageRecord> = locations
-        .iter()
-        .map(|(stage, beneath, location)| {
-            // A Send Location tried for a Port named apart from it is
-            // beneath that Port (`ExecutionTree::beneath`).
-            let scope = format!("{node}/{}/{beneath}", stage.name());
-            match failures.iter().find(|(name, _)| name == &location.name) {
-                Some((_, why)) => (scope, (Health::Done, severity(Health::Done)), why.clone()),
-                None => (scope, fine, format!("started at {}", location.address)),
-            }
-        })
-        .collect();
-    for (port, sent) in figures {
-        let scope = format!("{node}/{}/{port}", Stage::Send.name());
-        let unread = sent.unread.is_some();
-        let mood = match (sent.failing, sent.blocked, sent.unconfirmed) {
-            (0, _, 0) if !unread => fine,
-            (0, _, _) | (_, false, _) => (Health::Done, severity(Health::Done)),
-            (_, true, _) => (Health::Done, BLOCKED_SEVERITY),
-        };
-        match records.iter_mut().find(|(at, _, _)| *at == scope) {
-            Some((_, standing, evidence)) if *standing == fine => {
-                *standing = mood;
-                evidence.push_str(&format!("; {}", sent.evidence()));
-            }
-            Some(_) => {}
-            None => records.push((scope, mood, format!("Send Port; {}", sent.evidence()))),
-        }
-    }
-    records
-}
-
-/// The record of each Location the node knows and did not start, at
-/// `<node>/<stage>/<Location>`: Done, as a stopped one is, with no
-/// severity, saying [`configure::NOT_STARTED`] (the owner, 2026-10-13).
-fn not_started_records(node: &str, known: &[(&'static str, String)]) -> Vec<StageRecord> {
-    let said = configure::NOT_STARTED.to_string();
-    let record = |(stage, name): &(&str, String)| {
-        (
-            format!("{node}/{stage}/{name}"),
-            (Health::Done, 0),
-            said.clone(),
-        )
-    };
-    known.iter().map(record).collect()
-}
-
 /// The severity a record of `health` carries: none while Fine, a start's
 /// under way — a standby copying or catching up — a deliberate hold's, and
 /// the pain's.
@@ -377,14 +300,6 @@ const fn severity(health: Health) -> u8 {
     }
 }
 
-/// The severity of a Send Port whose sequence is blocked behind a Message
-/// that failed: above every other Done, since nothing more of that order
-/// key goes until an operator acts.
-const BLOCKED_SEVERITY: u8 = 95;
-
-/// One stage record: its scope, its mood with its severity, its evidence.
-type StageRecord = (String, (Health, u8), String);
-
 /// The Messages that failed at every Send Port of `figures`, each as
 /// [`PortFigures::published`] says it — a Port with none now among them.
 fn failed_messages(node: &str, figures: &BTreeMap<String, PortFigures>) -> Vec<FailedMessages> {
@@ -396,7 +311,9 @@ fn failed_messages(node: &str, figures: &BTreeMap<String, PortFigures>) -> Vec<F
 
 #[cfg(test)]
 mod tests {
+    use super::staged::BLOCKED_SEVERITY;
     use super::*;
+    use crate::budget::Lane;
     use crate::outcome::Outcomes;
     use observe::topology::link_id;
     use observe::{Counted, FailedMessage, Relation, Topology};
@@ -443,9 +360,34 @@ mod tests {
         }
     }
 
-    /// A Location started at `stage`, published beneath it by its name.
-    fn at(stage: Stage, name: &str) -> (Stage, String, configure::ConfiguredLocation) {
-        (stage, name.to_string(), configured(name))
+    /// A Location started at `stage`, published beneath it by its name, in
+    /// the small lane.
+    fn at(stage: Stage, name: &str) -> Started {
+        (stage, name.to_string(), configured(name), Lane::Small)
+    }
+
+    /// A Location that takes large Messages says so beside where it
+    /// started, so every operator view shows which endpoints take them
+    /// (open problem 256).
+    #[test]
+    fn a_location_taking_large_messages_says_so_in_its_evidence() {
+        let node = configure::fixture::test_cluster().node_scope(0);
+        let mut large = at(Stage::Receive, "Files");
+        large.3 = Lane::Large;
+        let locations = [large, at(Stage::Send, "Out")];
+        let records = stage_records(&node, &locations, &[], &BTreeMap::new());
+        let evidence = |scope: &str| {
+            records
+                .iter()
+                .find(|(at, _, _)| *at == format!("{node}/{scope}"))
+                .map(|(_, _, evidence)| evidence.clone())
+                .expect("published")
+        };
+        assert_eq!(
+            evidence("receive/Files"),
+            "started at out; takes large Messages"
+        );
+        assert_eq!(evidence("send/Out"), "started at out");
     }
 
     fn configured(name: &str) -> configure::ConfiguredLocation {

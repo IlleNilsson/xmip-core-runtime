@@ -4,7 +4,10 @@
 //! - a Message far larger than a chunk, routed to every Port of a Send Port
 //!   Group, is sent to each in bounded memory, read from Xmip Storage a
 //!   chunk at a time and never whole — what this process allocated is
-//!   counted;
+//!   counted; a large Message, over the node's ceiling, its Receive
+//!   Location and every Port of the Group take large Messages
+//!   (`allow_large_message`; open problem 256), and it is sent in the large
+//!   lane;
 //! - departures kept to their far ends' pace take each chunk from one read
 //!   of it, lent, rather than each reading it again;
 //! - a far end that stops taking holds the other departures of its Stream
@@ -23,11 +26,12 @@ use expression::Expression;
 use persist::storage::XmipStorage;
 use receive::ReceivedStream;
 use route::{Subscriber, Subscription};
-use xmip_core_runtime::budget::{CARRY_CHUNKS, STREAM_CHUNKS};
+use xmip_core_runtime::budget::{CARRY_CHUNKS, Lane, STREAM_CHUNKS};
 use xmip_core_runtime::fixture::{Drain, Failing, FarEnd, Operation, Stall};
 use xmip_core_runtime::ledger::CHUNK;
 use xmip_core_runtime::message_path::{Carried, ReceiveCycle, carry};
 use xmip_core_runtime::pool::hardware_threads;
+use xmip_core_runtime::receiving::ReceiveGate;
 use xmip_core_runtime::sending::Sends;
 
 use super::bounded::{Made, alone};
@@ -72,7 +76,10 @@ fn fan_out(
     let place = directory(test);
     let failing = Failing::over(test_node(&place));
     let storage: Arc<dyn XmipStorage> = failing.clone();
-    let ports: Vec<_> = PORTS.iter().map(|name| port(name, |_| {})).collect();
+    let ports: Vec<_> = PORTS
+        .iter()
+        .map(|name| port(name, |port| port.allow_large_message = true))
+        .collect();
     let sending = Sender {
         sends: Sends {
             locations: drains
@@ -98,8 +105,12 @@ fn fan_out(
         (CHUNK, &to_all()),
         sending,
         |runtime, pickup, gate| {
+            let gate = ReceiveGate {
+                lane: Lane::Large,
+                ..gate.clone()
+            };
             let fan_out = |received| {
-                let carried = carry(runtime, pickup, gate, received);
+                let carried = carry(runtime, pickup, &gate, received);
                 assert_eq!(
                     carried.cycle(),
                     ReceiveCycle::Completed,
@@ -246,12 +257,12 @@ fn sends_that_gather_more_than_the_byte_budget_holds_go_one_at_a_time() {
                 }
             });
             assert_eq!(
-                runtime.budget.sent.most(),
+                runtime.budget.small.sent.most(),
                 length,
                 "the budget, the tuning's"
             );
             assert_eq!(
-                runtime.budget.sent.held(),
+                runtime.budget.small.sent.held(),
                 0,
                 "every send let go of what it held"
             );

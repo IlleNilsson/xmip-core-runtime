@@ -192,7 +192,7 @@ pub(super) fn publish(
 ) -> Result<(), String> {
     let published = made.message(runtime, message)?;
     let promoted = promoted(runtime.gathering, &published)?;
-    let routing = route::publish(&promoted, runtime.subscriptions);
+    let routing = runtime.route(&promoted, published.length());
     let held = JourneyMessageRef {
         message_id: published.message_id(),
         stream_id: published.sections()[0].stream.id(),
@@ -221,9 +221,21 @@ pub(super) fn publish(
         }
     }
     if opened.is_empty() {
+        // Each decline's words: a large Message at a destination that takes
+        // none says so (open problem 256).
+        let why: Vec<String> = routing
+            .declines()
+            .iter()
+            .map(|(name, why)| format!("'{name}': {why}"))
+            .collect();
         return Err(format!(
-            "the Message {} it published matched no Subscription",
-            published.message_id()
+            "the Message {} it published matched no Subscription{}",
+            published.message_id(),
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", why.join("; "))
+            }
         ));
     }
     if !made.new.contains(&message) {

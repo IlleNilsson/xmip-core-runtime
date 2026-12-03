@@ -262,6 +262,7 @@ mod tests {
         let owned = Owned {
             claim,
             port: "Out".to_string(),
+            lane: crate::budget::Lane::Small,
             standing: Standing::confirmed(leases_on(step, 1)),
         };
         step.lock().owned.insert(JourneyId::new(7), owned);

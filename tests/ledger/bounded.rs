@@ -4,7 +4,9 @@
 //! its body is a reader that makes its bytes as they are read, the Ledger
 //! keeps it in chunks, and nothing on the way — the gates, Message
 //! creation, promotion, Publication — holds it whole. What this process
-//! allocates is counted while it is carried.
+//! allocates is counted while it is carried. It is a large Message, over
+//! the node's ceiling, so its Receive Location and the Send Port it is
+//! routed to take large Messages (`allow_large_message`; open problem 256).
 //!
 //! The count is the whole process's: one allocator, every thread. A test
 //! that holds a figure of it to a bound runs [`alone`], in a process of its
@@ -21,7 +23,7 @@ use xmip_core_runtime::ledger::CHUNK;
 use xmip_core_runtime::message_path::ReceiveCycle;
 use xmip_core_runtime::outcome::Arrived;
 
-use super::receive_cycle::receiving;
+use super::receive_cycle::receiving_large;
 use super::{directory, test_node};
 
 /// The estate's one counting allocator (`xcore::held`), as every test of
@@ -131,7 +133,7 @@ fn a_stream_far_larger_than_a_chunk_is_carried_in_bounded_memory() {
 fn carried_in_bounded_memory() {
     let place = directory("bounded");
     let node = test_node(&place);
-    let (most, carried) = receiving(&node, CHUNK, |carry| {
+    let (most, carried) = receiving_large(&node, CHUNK, |carry| {
         xcore::held::above(|| carry(ReceivedStream::new(Made::of(LENGTH), "tcp://127.0.0.1:1")))
     });
     assert_eq!(

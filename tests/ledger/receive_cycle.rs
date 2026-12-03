@@ -16,7 +16,7 @@ use receive::ReceivedStream;
 use route::{Gathering, Subscriber, Subscription};
 use xaudit::program_audit::ProgramAudit;
 use xcore::{SystemClock, UuidV7Generator, mechanism};
-use xmip_core_runtime::budget::NodeBudget;
+use xmip_core_runtime::budget::{Lane, NodeBudget};
 use xmip_core_runtime::configured_subscription::ConfiguredSubscription;
 use xmip_core_runtime::fixture::{Always, Open};
 use xmip_core_runtime::ledger::CHUNK;
@@ -192,16 +192,57 @@ pub fn on_working_node<T>(
         .collect();
     let pickup = Pickup::open(&node, configured, Arc::clone(storage), None).expect("opened");
     // A drop folder's circumstance is claimed, so the Location takes claimed
-    // at the transport, as a configured one writes `accept.transport`.
-    let gate = ReceiveGate::new(
-        "In",
-        Acceptance::closed().accepting(&mechanism::circumstance()),
-    )
-    .taking(Minimum {
-        transport: Required::Claimed,
-        ..Minimum::default()
-    });
+    // at the transport, as a configured one writes `accept.transport`; its
+    // ceiling the node's, as the node's start gives it.
+    let gate = ReceiveGate {
+        ceiling: runtime.budget.ceiling,
+        ..ReceiveGate::new(
+            "In",
+            Acceptance::closed().accepting(&mechanism::circumstance()),
+        )
+        .taking(Minimum {
+            transport: Required::Claimed,
+            ..Minimum::default()
+        })
+    };
     run(&runtime, &pickup, &gate)
+}
+
+/// [`receiving`]'s receive path at a Location that takes large Messages,
+/// routing everything to a Send Port that takes them too and that this
+/// node has no Location for (`allow_large_message`; open problem 256).
+pub fn receiving_large<T>(
+    storage: &Arc<dyn XmipStorage>,
+    chunk: usize,
+    run: impl FnOnce(&dyn Fn(ReceivedStream) -> Carried) -> T,
+) -> T {
+    let subscriptions = [subscription(
+        "onward",
+        "xmip.transport.mechanism = 'circumstance'",
+    )];
+    let sender = Sender {
+        sends: Sends {
+            ports: vec![super::sending::port("Out", |port| {
+                port.allow_large_message = true;
+            })],
+            ..Sends::default()
+        },
+        tuning: Tuning::default(),
+        node: node(),
+        audit: None,
+    };
+    on_node(
+        storage,
+        (chunk, &subscriptions),
+        sender,
+        |runtime, pickup, gate| {
+            let gate = ReceiveGate {
+                lane: Lane::Large,
+                ..gate.clone()
+            };
+            run(&|received| carry(runtime, pickup, &gate, received))
+        },
+    )
 }
 
 /// [`on_runtime`]'s receive path, as one call a Stream is carried by.

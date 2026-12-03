@@ -114,6 +114,20 @@ impl Runtime<'_> {
             ..*self
         }
     }
+
+    /// `promoted` routed over the node's Subscriptions, for a Message of
+    /// `length` bytes: one over the node's ceiling is large, and matches
+    /// only a destination that takes large Messages, every other match
+    /// declined in words (`crate::sending::large_only`; open problem 256).
+    #[must_use]
+    pub fn route(&self, promoted: &route::Promoted, length: u64) -> route::Routing {
+        crate::sending::large_only(
+            route::publish(promoted, self.subscriptions),
+            length,
+            self.budget.ceiling,
+            |to| self.sends.takes_large(to),
+        )
+    }
 }
 
 /// How a receive cycle ended, which is what the sender is told: only a

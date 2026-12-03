@@ -102,11 +102,12 @@ pub fn pick_up(runtime: &Runtime<'_>, pickup: &Pickup, released: &Released) -> R
         .clone()
         .map_or_else(|| released.destination.clone(), route::Subscriber::SendPort);
     let queue = step.queue(&to);
-    // Sent here only under a place the Send pool admits; without one it
-    // waits in the Port's queue, unclaimed, for room.
+    // Sent here only under a place the Send pool admits in its Port's lane;
+    // without one it waits in the Port's queue, unclaimed, for room.
+    let lane = runtime.sends.lane(&to);
     let sent_here = runtime.sends.serves(&to)
         && !send_step::sequential(runtime.sends, &to)
-        && step.admit(1) == 1;
+        && step.admit(lane, 1) == 1;
     let moved = HandOn {
         claim: claim.clone(),
         result: crate::ledger::journey_record(&work.journey),
@@ -126,7 +127,7 @@ pub fn pick_up(runtime: &Runtime<'_>, pickup: &Pickup, released: &Released) -> R
             .then(|| u64::try_from(step.lease().as_nanos()).unwrap_or(u64::MAX)),
     };
     let not_moved = |why: String| {
-        step.withdraw(usize::from(sent_here));
+        step.withdraw(lane, usize::from(sent_here));
         Err(why)
     };
     let asked = step.now();
@@ -150,6 +151,7 @@ pub fn pick_up(runtime: &Runtime<'_>, pickup: &Pickup, released: &Released) -> R
             work,
             facts,
             to,
+            lane,
             queue,
             claim,
             until: asked.saturating_add(xcore::clock::nanos(step.lease())),

@@ -230,6 +230,7 @@ fn a_pass_whose_claim_is_not_surely_held_writes_nothing_and_is_taken_up_again() 
                 work,
                 facts,
                 to,
+                lane: xmip_core_runtime::budget::Lane::Small,
                 queue,
                 claim,
                 until: runtime.clock.monotonic_nanos(),

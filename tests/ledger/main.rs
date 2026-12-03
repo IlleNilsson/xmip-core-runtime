@@ -60,10 +60,14 @@
 //! `untold.rs` a far end that could not be told, audited once per reason;
 //! `turned_away.rs` a caller past a bound turned away and audited while its
 //! Location serves the next, and a listener that cannot bind stopping it;
-//! `held_whole.rs` a Message above the ceiling a step holds it whole to
-//! refused in words before its sender is told, audited and never read
-//! whole, one where no step holds it whole taken, and a send that gathers
-//! one above it Failed in words;
+//! `held_whole.rs` a Message above its Location's ceiling refused in words
+//! before its sender is told, for its size where the Location takes no
+//! large Messages and by the step that would hold it whole where it does,
+//! audited and never read whole, and a send that gathers one above its
+//! node's ceiling Failed in words; `large.rs` a large Message taken where
+//! its Location takes large Messages and no step holds it whole, its
+//! content never read for routing, matched only by a destination that
+//! takes large Messages, and a Dead Message saying why where none does;
 //! `audited.rs` a Publication's audit record carrying its Message and its
 //! Stream's bytes, verified when read (ADR-0070); `work_process.rs` a Work
 //! Process's Instances correlated, batched and finished after a kill;
@@ -113,6 +117,7 @@ mod halts_at_publication;
 mod held;
 mod held_whole;
 mod killed;
+mod large;
 mod loopback;
 mod message_act;
 mod paced;

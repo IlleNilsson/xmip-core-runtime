@@ -26,6 +26,7 @@ use super::settles::ScanRead;
 use super::steps::{Step, Steps};
 use super::under_claim::{Under, under_claim};
 use super::{Departure, Owned};
+use crate::budget::Lane;
 use crate::departure::Progress;
 use crate::generation::ReceivedWork;
 use crate::message_path::Runtime;
@@ -85,6 +86,8 @@ fn scanning(
     let began = step.lock().behind.began();
     let sequenced = !crate::sequence::points_of(runtime.sends, to).is_empty()
         || crate::sequence::grouped(runtime.sends, to);
+    // Its Send Port's lane: the places its Messages take.
+    let lane = runtime.sends.lane(to);
     let mut present = HashSet::new();
     let mut found = Vec::new();
     // What each it finds took so far: the wake reaching this read.
@@ -128,7 +131,7 @@ fn scanning(
         let known = {
             let mut state = step.lock();
             state.owned.contains_key(&id)
-                || state.taking.contains(&id)
+                || state.taking.contains_key(&id)
                 || state
                     .passed
                     .get(&queue)
@@ -139,16 +142,17 @@ fn scanning(
         if known {
             continue;
         }
-        if step.admit(1) == 0 {
+        if step.admit(lane, 1) == 0 {
             // The pool is full: the rest waits unclaimed, read again
             // once a place frees, so nothing claimed lapses behind a
             // backlog and nothing waits in memory.
             step.starve(queue);
             return (found, false);
         }
-        step.lock().taking.insert(id);
+        step.lock().taking.insert(id, lane);
         let mut unclaimed = Unclaimed {
             to: to.clone(),
+            lane,
             queue,
             place,
             body: held.hold.body.clone(),
@@ -210,6 +214,8 @@ pub(super) enum Ready {
 /// queue, its place, what is kept beside it, and what finding it took.
 pub(super) struct Unclaimed {
     to: Subscriber,
+    /// Its Send Port's lane, the one its place was admitted in.
+    lane: Lane,
     queue: u128,
     place: (JourneyId, u64),
     body: Vec<u8>,
@@ -230,6 +236,7 @@ impl Unclaimed {
 pub(super) fn take(runtime: &Runtime<'_>, unclaimed: &Unclaimed) -> Option<Departure> {
     let Unclaimed {
         to,
+        lane,
         queue,
         place,
         body,
@@ -238,7 +245,7 @@ pub(super) fn take(runtime: &Runtime<'_>, unclaimed: &Unclaimed) -> Option<Depar
     let mut steps = steps.clone();
     steps.taken_up();
     match claimed_first(runtime, (to, *queue), *place, (body, &mut steps)) {
-        Taken::One(one) => Some(owned(runtime.send, to, *queue, (*one, steps))),
+        Taken::One(one) => Some(owned(runtime.send, (to, *lane), *queue, (*one, steps))),
         Taken::Passed | Taken::Unanswered => None,
     }
 }
@@ -248,7 +255,7 @@ pub(super) fn take(runtime: &Runtime<'_>, unclaimed: &Unclaimed) -> Option<Depar
 /// surely held a lease from when it was asked.
 fn owned(
     step: &super::SendStep,
-    to: &Subscriber,
+    (to, lane): (&Subscriber, Lane),
     queue: u128,
     (one, steps): (Took, Steps),
 ) -> Departure {
@@ -258,6 +265,7 @@ fn owned(
         work,
         facts,
         to: to.clone(),
+        lane,
         queue,
         claim,
         until: asked.saturating_add(nanos(step.lease)),

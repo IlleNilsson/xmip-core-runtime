@@ -1,6 +1,6 @@
 //! The send step its unit tests take: over an embedded Xmip Storage in
 //! memory, sealed under a key held in memory, for the test cluster's first
-//! node at the default `[tuning]`.
+//! node at the default `[tuning]`, or at one a test says.
 
 use std::sync::Arc;
 
@@ -13,6 +13,11 @@ use crate::tuning::Tuning;
 
 /// A send step nothing dispatches, over an empty Xmip Storage in memory.
 pub(super) fn step() -> SendStep {
+    step_tuned(&Tuning::default())
+}
+
+/// As [`step`], run as `tuning` says.
+pub(super) fn step_tuned(tuning: &Tuning) -> SendStep {
     let keys = Held::new(secret::fixture::Memory::default());
     let kek = KekName::new("storage").expect("a name");
     let storage: Arc<dyn XmipStorage> = Arc::new(
@@ -28,5 +33,5 @@ pub(super) fn step() -> SendStep {
     let cluster = configure::fixture::test_cluster();
     let node = cluster.node_scope(0);
     let told = (None, Arc::new(xcore::SystemClock) as _);
-    SendStep::new((&cluster.scope(), &node), storage, &Tuning::default(), told)
+    SendStep::new((&cluster.scope(), &node), storage, tuning, told)
 }

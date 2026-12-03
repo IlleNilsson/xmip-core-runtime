@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use configure::{ConfiguredLocation, LocationSettings};
+use configure::LocationSettings;
 use xaudit::origin::Origin;
 use xaudit::program_audit::ProgramAudit;
 
@@ -94,8 +94,9 @@ pub struct Running {
     capabilities: CapabilityRegistry,
     host_services: Vec<HostService>,
     /// Each Location it started: its stage, where it is published beneath
-    /// that stage (`ExecutionTree::beneath`), and its configuration.
-    locations: Vec<(node::Stage, String, ConfiguredLocation)>,
+    /// that stage (`ExecutionTree::beneath`), its configuration and its
+    /// lane (`ExecutionTree::lane`).
+    locations: Vec<publication::Started>,
     /// Each Location it knows and did not start, by stage and name.
     not_started: Vec<(&'static str, String)>,
     stopping: Arc<Stopping>,

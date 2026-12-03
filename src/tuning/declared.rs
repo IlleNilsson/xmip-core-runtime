@@ -9,7 +9,8 @@ use xcore::settings::Settings;
 use super::row::{count, duration, optional};
 use crate::act_watch::OPERATE_ACT;
 use crate::budget::{
-    NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD, RECEIVE_CHUNKS_PER_THREAD, SEND_CHUNKS_PER_THREAD,
+    LARGE_CHUNKS_PER_THREAD, LARGE_THREADS, NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD,
+    RECEIVE_CHUNKS_PER_THREAD, SEND_CHUNKS_PER_THREAD,
 };
 use crate::ledger::SEGMENTS;
 use crate::plane::limits;
@@ -147,10 +148,27 @@ pub const TUNING: &Settings = &Settings {
         optional(
             "whole_chunks",
             (1, 1_048_576),
-            "The most chunks of one Message a step that must hold it whole takes — a bound \
-             schema, a path into its content, a transport that gathers it; above, the Message is \
-             refused in words, a receive before its sender is told. Where it says nothing, the \
-             smaller of the node's byte budgets, its carries' and its sends'.",
+            "The node's ceiling, in chunks: the most of one Message a step that must hold it \
+             whole takes — a bound schema, a path into its content, a transport that gathers \
+             it. A Message above it is large: a Receive Location without allow_large_message \
+             refuses it in words before its sender is told, and routing sends it only to a \
+             destination that takes large Messages. Where it says nothing, the smaller of the \
+             node's byte budgets, its carries' and its sends'.",
+        ),
+        count(
+            "large_threads",
+            (1, 4096),
+            LARGE_THREADS,
+            "The threads of the node's large lane: the large Messages — over the ceiling, at a \
+             Location or Port with allow_large_message — it carries in at once, and those it \
+             sends at once, apart from the small ones' places.",
+        ),
+        count(
+            "large_chunks_per_thread",
+            (1, 65_536),
+            LARGE_CHUNKS_PER_THREAD,
+            "The chunks of large Messages the node's large lane holds at once, per thread of \
+             it: its byte budget for what it carries in, and for what it sends.",
         ),
         duration(
             "stream_stall",

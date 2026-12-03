@@ -30,6 +30,11 @@ pub struct ConfiguredSubscription {
     /// for a Work Process, or a Group no Application it is drawn in
     /// declares.
     pub ports: Vec<String>,
+    /// Whether its destination takes large Messages, as the Application
+    /// drawing it says (`configure::takes_large`): a Message over the
+    /// node's ceiling it matches goes there only where this holds (open
+    /// problem 256).
+    pub large: bool,
 }
 
 impl ConfiguredSubscription {
@@ -48,6 +53,7 @@ impl ConfiguredSubscription {
                     .iter()
                     .map(move |subscription| Self {
                         ports: reached(&subscription.destination, application),
+                        large: application.takes_large(&subscription.destination),
                         subscription: subscription.clone(),
                         application: file.name.clone(),
                         file: file.file.clone(),
@@ -75,6 +81,7 @@ impl ConfiguredSubscription {
             application: String::new(),
             file: String::new(),
             entry: String::new(),
+            large: false,
         }
     }
 

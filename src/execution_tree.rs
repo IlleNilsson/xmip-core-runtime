@@ -629,6 +629,44 @@ keys = ["context:Party"]
         assert_eq!(tree.receive_ports, [] as [BoundReceivePort; 0]);
     }
 
+    /// A Location takes the large lane where its Ports take large
+    /// Messages: a Receive Location where it and its Receive Port are
+    /// switched on, a Send Location where the Send Port it leaves by is
+    /// (`allow_large_message`; open problem 256); the small lane otherwise.
+    #[test]
+    fn a_location_takes_the_large_lane_where_its_ports_take_large_messages() {
+        use crate::budget::Lane;
+        use node::Stage;
+        let tree = |place: usize, switched: &[&str]| {
+            let mut text = orders_text(place);
+            for name in switched {
+                let at = format!("name = \"{name}\"\n");
+                let first = text.rfind(&at).expect("in the Application");
+                text.insert_str(first + at.len(), "allow_large_message = true\n");
+            }
+            let document = configure::parse_toml(&text).expect("parses");
+            let design = application(&document);
+            build_execution_tree(document, &[design], &Declarations::new())
+                .expect("binds")
+                .0
+        };
+        assert_eq!(tree(0, &[]).lane(Stage::Receive, "OrdersIn"), Lane::Small);
+        assert_eq!(
+            tree(0, &["Orders", "OrdersIn"]).lane(Stage::Receive, "OrdersIn"),
+            Lane::Large
+        );
+        assert_eq!(
+            tree(1, &["Billing"]).lane(Stage::Send, "Billing"),
+            Lane::Large
+        );
+        assert_eq!(tree(1, &[]).lane(Stage::Send, "Billing"), Lane::Small);
+        assert_eq!(
+            tree(0, &["Orders", "OrdersIn"]).lane(Stage::Process, "OrdersIn"),
+            Lane::Small,
+            "a Work Process takes no large Messages"
+        );
+    }
+
     #[test]
     fn a_binding_of_an_application_not_given_is_refused() {
         let report =

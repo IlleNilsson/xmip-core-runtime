@@ -11,7 +11,10 @@
 //! holds and the audit record of the write go to Xmip Storage with the
 //! entry taken out, as one write (`persist::storage::Replay`); a Replay
 //! asked again after a lost answer writes nothing twice. A Message that
-//! still matches nothing stays where it is, and the refusal says why.
+//! still matches nothing stays where it is, and the refusal says why. A
+//! Message over the node's ceiling matches only a destination that takes
+//! large Messages, as at its arrival (open problem 256), so one kept for
+//! want of such a destination is replayed once one takes them.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -79,13 +82,33 @@ impl Pickup {
             .fold(Promoted::new(), |promoted, one| {
                 promoted.set(&one.name, &one.value)
             });
-        let subscriptions: Vec<route::Subscription> = self
+        let (subscriptions, large): (Vec<route::Subscription>, Vec<bool>) = self
             .lock()
             .entries
             .iter()
-            .map(|entry| entry.configured.subscription.clone())
-            .collect();
-        let routing = publish(&promoted, &subscriptions);
+            .map(|entry| {
+                (
+                    entry.configured.subscription.clone(),
+                    entry.configured.large,
+                )
+            })
+            .unzip();
+        let length = match self.storage.read_stream(entry.stream) {
+            Ok(kept) => kept.map_or(0, |kept| kept.length),
+            Err(error) => return Err(self.not_replayed(id, &error.to_string())),
+        };
+        let takes = |to: &route::Subscriber| {
+            subscriptions
+                .iter()
+                .zip(&large)
+                .any(|(subscription, large)| *large && &subscription.destination == to)
+        };
+        let routing = crate::sending::large_only(
+            publish(&promoted, &subscriptions),
+            length,
+            self.ceiling,
+            takes,
+        );
         let ids = UuidV7Generator;
         let held = JourneyMessageRef {
             message_id: id,

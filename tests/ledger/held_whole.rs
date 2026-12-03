@@ -6,22 +6,28 @@
 //!
 //! - a Message at its Receive Location's ceiling passes a step that reads
 //!   it whole — routing through a path into its content — and one a byte
-//!   over is refused in words before its sender is told: its far end told
-//!   it is refused, never that it was taken, and the refusal audited;
-//! - a Location with no such step takes a Message far over its ceiling;
+//!   over is refused in words before its sender is told: at a Location
+//!   that takes no large Messages for its size alone, at one that takes
+//!   them (`allow_large_message`; open problem 256) by the step that would
+//!   hold it whole; its far end told it is refused, never that it was
+//!   taken, and the refusal audited;
 //! - a Message far over the ceiling is refused without being read whole,
 //!   what this process allocated counted;
-//! - a send whose transport gathers takes a Message at the ceiling and
-//!   fails one a byte over in words, its Journey Failed and kept in its
+//! - a send whose transport gathers takes a Message at its node's ceiling
+//!   and fails one a byte over in words — routed where the ceiling is
+//!   higher, each node's its own — its Journey Failed and kept in its
 //!   queue for an operator's Retry or Dismiss, nothing held for it.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use xcore::lock::Locked;
+use xcore::{Mechanism, mechanism};
 
 use audit_file::FileSink;
 use expression::Expression;
+use identify::{IdentifyError, MessageIdentifier, Presented};
 use journey::JourneyState;
+use message::Message;
 use path::{Namespaces, PathEngine};
 use path_dot::DotLanguage;
 use receive::ReceivedStream;
@@ -29,27 +35,28 @@ use route::{Gathering, Source, Subscriber, Subscription};
 use route_content::ContentSource;
 use transport::{Acknowledgement, Arrivals, Directions, Refusal, Transport, Verdict, Waiting};
 use xaudit::program_audit::ProgramAudit;
-use xmip_core_runtime::budget::Ceiling;
+use xmip_core_runtime::budget::{Ceiling, Lane, NodeBudget};
 use xmip_core_runtime::fixture::FarEnd;
 use xmip_core_runtime::ledger::CHUNK;
 use xmip_core_runtime::message_path::{ReceiveCycle, Runtime, carry};
 use xmip_core_runtime::outcome::{Arrived, Refused};
 use xmip_core_runtime::receiving::{ReceiveGate, Receiving};
 use xmip_core_runtime::stopping::Stopping;
+use xmip_core_runtime::tuning::Tuning;
 
 use super::bounded::{Made, alone};
 use super::drained::location;
-use super::receive_cycle::{node, on_node, on_runtime, on_runtime_with};
+use super::receive_cycle::{node, on_node, on_runtime_with};
 use super::sending::{dispatching, journey, memory, onward, out, sender, taking, waiting};
 use super::stopped::until_stopped;
 use super::{directory, test_node};
 
 /// The ceiling the Receive Location's tests hold their Messages to: a few
 /// kilobytes, so a Message at it and one over it are small.
-const CEILING: u64 = 4096;
+pub(super) const CEILING: u64 = 4096;
 
 /// An order of exactly `length` bytes, its identifier `A-1`.
-fn order(length: u64) -> Vec<u8> {
+pub(super) fn order(length: u64) -> Vec<u8> {
     let tail = br#""}}"#;
     let mut order = br#"{"order":{"id":"A-1","pad":""#.to_vec();
     order.resize(usize::try_from(length).expect("small") - tail.len(), b'x');
@@ -60,7 +67,7 @@ fn order(length: u64) -> Vec<u8> {
 /// The Subscription `orders`, by an order's identifier read through a path
 /// into its content — a step that holds the content whole — to a Send Port
 /// this node has no Location for.
-fn by_content() -> [Subscription; 1] {
+pub(super) fn by_content() -> [Subscription; 1] {
     [Subscription::new(
         "orders",
         Subscriber::SendPort("Out".to_string()),
@@ -70,7 +77,7 @@ fn by_content() -> [Subscription; 1] {
 
 /// What a node reading content through the dot language compiles
 /// `subscriptions`' filters into.
-fn reading_content(subscriptions: &[Subscription]) -> Gathering {
+pub(super) fn reading_content(subscriptions: &[Subscription]) -> Gathering {
     let engine = PathEngine::new(vec![Box::new(DotLanguage)]);
     let content = ContentSource::new(engine, Namespaces::new());
     let sources: [&dyn Source; 1] = [&content];
@@ -78,7 +85,7 @@ fn reading_content(subscriptions: &[Subscription]) -> Gathering {
 }
 
 /// A Stream received from loopback.
-fn received(body: impl std::io::Read + Send + 'static) -> ReceivedStream {
+pub(super) fn received(body: impl std::io::Read + Send + 'static) -> ReceivedStream {
     ReceivedStream::new(body, "tcp://127.0.0.1:1")
 }
 
@@ -134,21 +141,64 @@ impl Transport for Handing {
 }
 
 #[test]
+fn a_message_over_the_ceiling_of_a_location_taking_no_large_messages_is_refused_before_it_is_told()
+{
+    refused_before_told(
+        Lane::Small,
+        "a Message over the 4096 bytes the Receive Location 'In' takes: it takes no large \
+         Messages",
+    );
+}
+
+#[test]
 fn a_message_over_the_ceiling_of_a_step_holding_it_whole_is_refused_before_it_is_told() {
-    let at = directory("held-whole");
+    refused_before_told(
+        Lane::Large,
+        "4097 bytes is over the 4096 bytes a step that holds a Message whole takes",
+    );
+}
+
+/// A message identifier that reads the Message's envelope whole, as an
+/// interchange's does: a step that holds it whole.
+struct ReadsWhole;
+
+impl MessageIdentifier for ReadsWhole {
+    fn mechanism(&self) -> Mechanism {
+        mechanism::edi_x12_interchange()
+    }
+
+    fn identify(&self, message: &Message) -> Result<Option<Presented>, IdentifyError> {
+        message.sections()[0].stream.load()?;
+        Ok(None)
+    }
+}
+
+/// A Message at the ceiling of a Location in `lane`, routed by a path into
+/// its content, and one a byte over, refused in `words` before its sender
+/// is told, and audited: at a Location that takes large Messages, by a
+/// message identifier that reads it whole.
+fn refused_before_told(lane: Lane, words: &str) {
+    let at = directory(if lane.large() {
+        "held-whole-large"
+    } else {
+        "held-whole"
+    });
     let storage = test_node(&at.join("node"));
     let audited = at.join("audit");
     let subscriptions = by_content();
     let told = Arc::new(Mutex::new(Vec::new()));
     let arrived = Mutex::new(Vec::new());
+    let reads: [&dyn MessageIdentifier; 1] = [&ReadsWhole];
     let ended = on_runtime_with(&storage, CHUNK, &subscriptions, |runtime, pickup, gate| {
         let gathering = reading_content(&subscriptions);
         let runtime = Runtime {
             gathering: &gathering,
+            message_identifiers: if lane.large() { &reads } else { &[] },
             ..*runtime
         };
         let gate = ReceiveGate {
             ceiling: Ceiling::of(CEILING),
+            lane,
             ..gate.clone()
         };
         let handing = Box::new(Handing {
@@ -184,7 +234,6 @@ fn a_message_over_the_ceiling_of_a_step_holding_it_whole_is_refused_before_it_is
     else {
         panic!("a byte over, refused for the ceiling: {:?}", arrived[1]);
     };
-    let words = "4097 bytes is over the 4096 bytes a step that holds a Message whole takes";
     assert!(over.to_string().starts_with(words), "{over}");
     assert_eq!(
         *told.locked(),
@@ -196,29 +245,6 @@ fn a_message_over_the_ceiling_of_a_step_holding_it_whole_is_refused_before_it_is
         std::fs::read_to_string(audited.join(xaudit::audit_store::FILE_NAME)).expect("audited");
     let refused = "the Receive Location 'In' refused a Stream above its ceiling: ";
     assert!(text.contains(&format!("{refused}{words}")), "{text}");
-}
-
-#[test]
-fn a_message_far_over_the_ceiling_passes_where_no_step_holds_it_whole() {
-    let storage = memory();
-    let carried = on_runtime(&storage, CHUNK, |runtime, pickup, gate| {
-        let small = ReceiveGate {
-            ceiling: Ceiling::of(CEILING),
-            ..gate.clone()
-        };
-        carry(
-            runtime,
-            pickup,
-            &small,
-            received(Cursor::new(order(16 * CEILING))),
-        )
-    });
-    assert_eq!(
-        carried.cycle(),
-        ReceiveCycle::Completed,
-        "routed on its context alone, read in chunks: {:?}",
-        carried.arrived
-    );
 }
 
 #[test]
@@ -270,16 +296,25 @@ fn refused_unread() {
 fn a_send_that_gathers_takes_a_message_at_the_ceiling_and_fails_one_over_in_words() {
     let storage = memory();
     let (far, taken) = FarEnd::answering(taking());
-    let mut sending = sender(node(), far, out(|_| {}));
-    sending.tuning.whole_chunks = Some(1);
+    let sending = sender(node(), far, out(|_| {}));
     let chunk = CHUNK as u64;
+    // Each node's ceiling is its own: a Message routed where the ceiling
+    // is higher is sent by a node whose ceiling is one chunk.
+    let tight = NodeBudget::of(&Tuning {
+        whole_chunks: Some(1),
+        ..Tuning::default()
+    });
     on_node(
         &storage,
         (CHUNK, &onward()),
         sending,
         |runtime, pickup, gate| {
-            assert_eq!(runtime.budget.ceiling, Ceiling::of(chunk), "one chunk");
-            dispatching(runtime, |told| {
+            let sends = Runtime {
+                budget: &tight,
+                ..*runtime
+            };
+            assert_eq!(sends.budget.ceiling, Ceiling::of(chunk), "one chunk");
+            dispatching(&sends, |told| {
                 let at = carry(runtime, pickup, gate, received(Made::of(chunk)));
                 let over = carry(runtime, pickup, gate, received(Made::of(chunk + 1)));
                 for carried in [&at, &over] {
@@ -298,7 +333,7 @@ fn a_send_that_gathers_takes_a_message_at_the_ceiling_and_fails_one_over_in_word
                     [over],
                     "kept for an operator's Retry or Dismiss"
                 );
-                assert_eq!(runtime.budget.sent.held(), 0, "nothing held for it");
+                assert_eq!(sends.budget.small.sent.held(), 0, "nothing held for it");
             });
         },
     );

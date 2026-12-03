@@ -34,6 +34,8 @@
 //! failed_window = 100                         # send_step::FAILED_WINDOW
 //! send_chunks_per_thread = 16                 # budget::SEND_CHUNKS_PER_THREAD
 //! # whole_chunks, left out: the smaller byte budget (budget::Ceiling::node)
+//! large_threads = 4                           # budget::LARGE_THREADS
+//! large_chunks_per_thread = 16                # budget::LARGE_CHUNKS_PER_THREAD
 //! stream_stall = "100ms"                      # stream_share::STREAM_STALL
 //! storage_timeout = "5s"                      # persist's client::TIMEOUT
 //! storage_pass_over = "5s"                    # persist's client::PASS_OVER
@@ -112,6 +114,12 @@ pub struct Tuning {
     /// The ceiling of one Message held whole, in chunks; `None` where the
     /// node says none, and its byte budget is (`crate::budget::Ceiling`).
     pub whole_chunks: Option<usize>,
+    /// The threads of the node's large lane: the large Messages it carries
+    /// in at once, and those it sends at once (`crate::budget::Lane`).
+    pub large_threads: usize,
+    /// The chunks of large Messages the large lane holds at once, per thread
+    /// of it.
+    pub large_chunks_per_thread: usize,
     pub stream_stall: Duration,
     pub storage_timeout: Duration,
     pub storage_pass_over: Duration,
@@ -207,6 +215,8 @@ impl Tuning {
             whole_chunks: read
                 .optional_integer("whole_chunks")
                 .and_then(|chunks| usize::try_from(chunks).ok()),
+            large_threads: count("large_threads"),
+            large_chunks_per_thread: count("large_chunks_per_thread"),
             stream_stall: duration("stream_stall"),
             storage_timeout: duration("storage_timeout"),
             storage_pass_over: duration("storage_pass_over"),
@@ -450,6 +460,13 @@ mod tests {
             (RECEIVE_CHUNKS_PER_THREAD, SEND_CHUNKS_PER_THREAD)
         );
         assert_eq!(tuning.whole_chunks, None, "the byte budget's, worked out");
+        assert_eq!(
+            (tuning.large_threads, tuning.large_chunks_per_thread),
+            (
+                crate::budget::LARGE_THREADS,
+                crate::budget::LARGE_CHUNKS_PER_THREAD
+            )
+        );
     }
 
     #[test]
@@ -469,10 +486,15 @@ mod tests {
              storage_unwaited = 64\noperate_act = \"250ms\"\nconnect_retransmit = \"300ms\"\n\
              connect_retransmissions = 0\nstorage_writer_kept = 32\nstorage_connections = 40\n\
              storage_handshakes = 4\nstorage_handshake = \"2s\"\nsync_connections = 12\n\
-             sync_handshakes = 3\nwhole_chunks = 7\n",
+             sync_handshakes = 3\nwhole_chunks = 7\nlarge_threads = 3\n\
+             large_chunks_per_thread = 5\n",
         )
         .expect("reads");
         assert_eq!(tuning.whole_chunks, Some(7));
+        assert_eq!(
+            (tuning.large_threads, tuning.large_chunks_per_thread),
+            (3, 5)
+        );
         assert_eq!(
             crate::budget::Ceiling::node(&tuning).bytes(),
             7 * tuning.chunk() as u64,

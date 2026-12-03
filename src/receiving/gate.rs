@@ -5,7 +5,7 @@ use authenticate::{Acceptance, Authenticator};
 use configure::{ConfiguredLocation, PartyConfiguration};
 use receive::IdentityPolicy;
 
-use crate::budget::Ceiling;
+use crate::budget::{Ceiling, Lane};
 use crate::sequence::Point;
 use crate::tuning::Tuning;
 
@@ -24,12 +24,16 @@ pub struct ReceiveGate {
     /// The sequences its Streams hold a place in end to end: its own by
     /// default, one Stream at a time (`crate::sequence`).
     pub points: Vec<Point>,
-    /// The most of one Message a step at this Location holds whole: the
-    /// node's as it starts, of a node whose `[tuning]` says nothing until
-    /// then. A Message above it meets such a step refused in words before
-    /// its sender is told (`crate::arrival`); open problem 256 lifts it for
-    /// a Location that takes large Messages.
+    /// The node's ceiling, as it starts; of a node whose `[tuning]` says
+    /// nothing until then. A Message above it is large: refused in words
+    /// before its sender is told where the Location takes none, and taken
+    /// where it does — the ceiling lifted for it — while a step that must
+    /// hold one whole still holds it only to this (`crate::arrival`).
     pub ceiling: Ceiling,
+    /// The lane its arrivals take: the large lane where it takes large
+    /// Messages, it and its Receive Port switched on (open problem 256;
+    /// `crate::budget::Lane`), the small lane otherwise.
+    pub lane: Lane,
 }
 
 impl ReceiveGate {
@@ -85,6 +89,7 @@ impl ReceiveGate {
                 port: String::new(),
                 points: vec![Point::receive_location(&configured.name)],
                 ceiling: Ceiling::node(&Tuning::default()),
+                lane: Lane::Small,
             })
         } else {
             Err(problems)
@@ -102,6 +107,7 @@ impl ReceiveGate {
             port: String::new(),
             points: vec![Point::receive_location(location)],
             ceiling: Ceiling::node(&Tuning::default()),
+            lane: Lane::Small,
         }
     }
 

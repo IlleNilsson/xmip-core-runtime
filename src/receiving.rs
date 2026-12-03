@@ -170,11 +170,12 @@ impl Receiving {
             if ended.is_err() {
                 break;
             }
-            // No more arrivals are taken than this Location's pool and the
-            // node's carry budget both have room for; the rest stay at the
-            // far end. With none at the node, this waits for a carry to end.
+            // No more arrivals are taken than this Location's pool and its
+            // lane's carry budget both have room for; the rest stay at the
+            // far end. With none in the lane, this waits for a carry to end.
             let room = limits.most.max(1) - carrying.count;
-            let places = runtime.budget.carries.hold_up_to(room as u64);
+            let lane = runtime.budget.lane(self.gate.lane);
+            let places = lane.carries.hold_up_to(room as u64);
             let began = Instant::now();
             let most = usize::try_from(places.charge()).unwrap_or(1);
             let received = self.transport.receive_up_to(most);
@@ -316,7 +317,8 @@ impl Receiving {
                 };
                 // Never refused: the bytes carries hold answer to one carry
                 // at least, and it goes alone where it is more than them all.
-                let bytes = runtime.budget.received.hold(runtime.budget.carry());
+                let lane = runtime.budget.lane(self.gate.lane);
+                let bytes = lane.received.hold(runtime.budget.carry());
                 let carried = carry(runtime, pickup, &self.gate, received);
                 drop(bytes);
                 self.audit_refused(&carried);

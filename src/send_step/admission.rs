@@ -12,6 +12,11 @@
 //! Publication claimed every Message it queued for a Port this node sends
 //! and handed it on, and the pool queued whatever came, however much.
 //!
+//! **Each lane has places of its own** (open problem 256): the small lane
+//! the pool's most, the large lane `[tuning] large_threads`, a Message's
+//! place taken in its Send Port's lane ([`crate::budget::Lane`]), so a
+//! large Message never takes a place a small one waits for.
+//!
 //! **A Message waiting for a retry holds no place** (the owner,
 //! 2026-10-16; open problem 43). Its hand-on releases its claim and keeps
 //! its due time at its place in its queue, and its place in the pool frees
@@ -20,7 +25,7 @@
 //! stayed owned, its claim kept to its due time, and counted here.
 //!
 //! **What it owns, it owns under a claim** ([`Owned`]): each Message's
-//! claim, its Send Port, and where the claim stands
+//! claim, its Send Port, its lane, and where the claim stands
 //! ([`super::renewal`]). A Publication's claims are owned only where Xmip
 //! Storage's answer says this node holds them ([`SendStep::confirmed`]).
 
@@ -28,13 +33,15 @@ use persist::storage::Claim;
 use xcore::JourneyId;
 
 use super::{Departure, LinedUp, SendStep, State, renewal};
+use crate::budget::Lane;
 
 /// A Message this node holds claimed, in flight on the Send pool: its Send
-/// Port, and where its claim stands.
+/// Port, the lane its place is in, and where its claim stands.
 #[derive(Clone, Debug)]
 pub(super) struct Owned {
     pub(super) claim: Claim,
     pub(super) port: String,
+    pub(super) lane: Lane,
     pub(super) standing: renewal::Standing,
 }
 
@@ -44,40 +51,106 @@ impl Owned {
         Self {
             claim: departure.claim.clone(),
             port: departure.to.name().to_string(),
+            lane: departure.lane,
             standing: renewal::Standing::confirmed(departure.until),
         }
     }
 }
 
+/// Places in the Send pool, in each lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Places {
+    small: usize,
+    large: usize,
+}
+
+impl Places {
+    /// The places in `lane`.
+    pub(super) const fn of(self, lane: Lane) -> usize {
+        match lane {
+            Lane::Small => self.small,
+            Lane::Large => self.large,
+        }
+    }
+
+    /// `count` more in `lane`.
+    pub(super) const fn add(&mut self, lane: Lane, count: usize) {
+        *self.at(lane) += count;
+    }
+
+    /// `count` fewer in `lane`, none at least.
+    pub(super) const fn take(&mut self, lane: Lane, count: usize) {
+        let at = self.at(lane);
+        *at = at.saturating_sub(count);
+    }
+
+    /// `other`'s fewer, in each lane.
+    pub(super) const fn less(&mut self, other: Self) {
+        self.take(Lane::Small, other.small);
+        self.take(Lane::Large, other.large);
+    }
+
+    const fn is_empty(self) -> bool {
+        self.small == 0 && self.large == 0
+    }
+
+    const fn at(&mut self, lane: Lane) -> &mut usize {
+        match lane {
+            Lane::Small => &mut self.small,
+            Lane::Large => &mut self.large,
+        }
+    }
+}
+
 impl SendStep {
-    /// Places in the Send pool for up to `wanted` Messages: as many as it
-    /// has room for now, each held until the Message it was taken for is
-    /// owned ([`SendStep::own`]) or the place is given back
-    /// ([`SendStep::withdraw`]).
-    pub(crate) fn admit(&self, wanted: usize) -> usize {
+    /// Places in the Send pool for up to `wanted` Messages in `lane`: as
+    /// many as it has room for there now, each held until the Message it
+    /// was taken for is owned ([`SendStep::own`]) or the place is given
+    /// back ([`SendStep::withdraw`]).
+    pub(crate) fn admit(&self, lane: Lane, wanted: usize) -> usize {
         let mut state = self.lock();
-        let admitted = wanted.min(self.room_in(&state));
-        state.admitted += admitted;
+        let admitted = wanted.min(self.room_in(&state, lane));
+        state.admitted.add(lane, admitted);
         admitted
     }
 
-    /// `places` admitted and not used: what a Publication or a move Xmip
-    /// Storage did not take had them, or a scan claimed nothing with one.
-    pub(crate) fn withdraw(&self, places: usize) {
-        if places == 0 {
-            return;
-        }
+    /// Places for up to `wanted` Messages, in each lane: as
+    /// [`SendStep::admit`], under one lock.
+    pub(super) fn admit_each(&self, wanted: Places) -> Places {
         let mut state = self.lock();
-        state.admitted = state.admitted.saturating_sub(places);
-        state.freed();
-        drop(state);
-        self.wake.notify_all();
+        let mut admitted = Places::default();
+        for lane in [Lane::Small, Lane::Large] {
+            let room = wanted.of(lane).min(self.room_in(&state, lane));
+            admitted.add(lane, room);
+            state.admitted.add(lane, room);
+        }
+        admitted
+    }
+
+    /// `places` admitted in `lane` and not used: what a move Xmip Storage
+    /// did not take had them, or a scan claimed nothing with one.
+    pub(crate) fn withdraw(&self, lane: Lane, places: usize) {
+        let mut given = Places::default();
+        given.add(lane, places);
+        self.give_back(given);
     }
 
     /// The places `lined` was admitted, given back: its Publication was not
     /// written, or nothing it claimed is to be sent here.
     pub(crate) fn withdrawn(&self, lined: &LinedUp) {
-        self.withdraw(lined.admitted);
+        self.give_back(lined.admitted);
+    }
+
+    /// `places` admitted and not used, given back, in each lane.
+    fn give_back(&self, places: Places) {
+        if places.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state.admitted.less(places);
+        state.freed();
+        drop(state);
+        self.wake.notify_all();
     }
 
     /// `lined` as its Publication's write answered: only the claims Xmip
@@ -93,32 +166,61 @@ impl SendStep {
                 .find(|kept| kept.journey == claim.journey && kept.token == claim.token)
                 .cloned()
         };
-        let before = lined.claimed.len();
+        let mut gone = Places::default();
         lined.claimed = std::mem::take(&mut lined.claimed)
             .into_iter()
-            .filter_map(|(id, to, queue, claim)| Some((id, to, queue, held(&claim)?)))
+            .filter_map(|(id, to, queue, claim, lane)| {
+                let Some(kept) = held(&claim) else {
+                    gone.add(lane, 1);
+                    return None;
+                };
+                Some((id, to, queue, kept, lane))
+            })
             .collect();
-        let gone = before - lined.claimed.len();
-        lined.admitted = lined.admitted.saturating_sub(gone);
-        self.withdraw(gone);
+        lined.admitted.less(gone);
+        self.give_back(gone);
     }
 
-    /// How many more Messages the Send pool can take now: its most threads,
-    /// less every Message this node owns and every place admitted for one.
-    pub(crate) fn room(&self) -> usize {
-        self.room_in(&self.lock())
+    /// How many more Messages the Send pool can take in `lane` now: its
+    /// places there, less every Message this node owns there and every
+    /// place admitted there for one.
+    pub(crate) fn room(&self, lane: Lane) -> usize {
+        self.room_in(&self.lock(), lane)
     }
 
-    fn room_in(&self, state: &State) -> usize {
-        let held = state.owned.len() + state.admitted;
-        self.limits.most.max(1).saturating_sub(held)
+    fn room_in(&self, state: &State, lane: Lane) -> usize {
+        let owned = state
+            .owned
+            .values()
+            .filter(|owned| owned.lane == lane)
+            .count();
+        let held = owned + state.admitted.of(lane);
+        self.places(lane).max(1).saturating_sub(held)
+    }
+
+    /// The places in `lane`: the pool's most in the small lane, `[tuning]
+    /// large_threads` in the large.
+    const fn places(&self, lane: Lane) -> usize {
+        match lane {
+            Lane::Small => self.limits.most,
+            Lane::Large => self.large,
+        }
+    }
+
+    /// The bounds of the pool its sends run on: the threads of both lanes,
+    /// each lane held to its own by admission.
+    pub(super) const fn pool(&self) -> crate::pool::Limits {
+        crate::pool::Limits {
+            most: self.limits.most + self.large,
+            ..self.limits
+        }
     }
 
     /// The Message of the Journey `id`, claimed under a place admitted for
-    /// it, owned now.
+    /// it in its lane, owned now.
     pub(super) fn own(&self, id: JourneyId, owned: Owned) {
         let mut state = self.lock();
-        state.admitted = state.admitted.saturating_sub(1);
+        state.admitted.take(owned.lane, 1);
         state.taking.remove(&id);
         state.owned.insert(id, owned);
     }
@@ -128,8 +230,8 @@ impl SendStep {
     /// Storage did not answer — and its place given back.
     pub(super) fn untake(&self, id: JourneyId) {
         let mut state = self.lock();
-        if state.taking.remove(&id) {
-            state.admitted = state.admitted.saturating_sub(1);
+        if let Some(lane) = state.taking.remove(&id) {
+            state.admitted.take(lane, 1);
         }
         state.freed();
         drop(state);
@@ -142,7 +244,7 @@ impl SendStep {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn takes(&self, id: JourneyId) -> bool {
-        self.lock().taking.contains(&id)
+        self.lock().taking.contains_key(&id)
     }
 
     /// `queue` holds Messages the pool had no room for: read again as soon
@@ -164,5 +266,37 @@ impl State {
                 self.asked.push(queue);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tuning::Tuning;
+
+    #[test]
+    fn each_lane_admits_to_its_own_places_and_a_full_one_leaves_the_other_room() {
+        let tuning = Tuning {
+            large_threads: 2,
+            ..Tuning::default()
+        };
+        let step = super::super::fixture::step_tuned(&tuning);
+        let small = step.room(Lane::Small);
+        assert_eq!(small, tuning.send().most);
+        assert_eq!(step.room(Lane::Large), 2);
+        assert_eq!(step.pool().most, small + 2);
+
+        assert_eq!(step.admit(Lane::Large, 5), 2, "the large lane's places");
+        assert_eq!(step.room(Lane::Large), 0);
+        assert_eq!(step.room(Lane::Small), small, "the small lane untouched");
+        assert_eq!(step.admit(Lane::Small, 1), 1);
+
+        step.withdraw(Lane::Large, 1);
+        assert_eq!(step.room(Lane::Large), 1);
+        let mut wanted = Places::default();
+        wanted.add(Lane::Large, 3);
+        wanted.add(Lane::Small, 1);
+        let admitted = step.admit_each(wanted);
+        assert_eq!((admitted.of(Lane::Small), admitted.of(Lane::Large)), (1, 1));
     }
 }

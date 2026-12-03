@@ -251,12 +251,20 @@ fn what_the_carries_hold_is_held_within_the_node_byte_budget() {
 fn held_within_the_node_byte_budget() {
     // A carry is counted as holding eight chunks, and the node lets its
     // carries hold one chunk each: an eighth of them carry at once.
+    // Its Streams are no large Messages: the ceiling holds one, whatever
+    // the machine (open problem 256).
+    const LENGTH: u64 = 4 * 1024 * 1024;
     let tuning = Tuning {
         receive_chunks_per_thread: 1,
+        whole_chunks: Some(
+            LENGTH
+                .div_ceil(CHUNK as u64)
+                .try_into()
+                .expect("a few chunks"),
+        ),
         ..Tuning::default()
     };
-    let budget = NodeBudget::of(&tuning).received.most() as usize;
-    const LENGTH: u64 = 4 * 1024 * 1024;
+    let budget = NodeBudget::of(&tuning).small.received.most() as usize;
     let items = hardware_threads();
     let (most, counts) = xcore::held::above(|| {
         serve_two(

@@ -15,18 +15,26 @@
 //! the retry guard its program linked, built once as the node starts
 //! ([`guards`]), which judges every try of it that did not send (ADR-0048,
 //! amendment 2026-11-14).
+//!
+//! **A Send Port says whether it takes large Messages**, and a Send Port
+//! Group takes them where every Port in it does (`configure::takes_large`;
+//! open problem 256): a Message over the node's ceiling is routed only to
+//! one that does ([`large_only`]), and every Message bound for one is sent
+//! in the node's large lane ([`Sends::lane`]).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use configure::application::destination_words;
 use configure::{ConfiguredLocation, DesignedSendPort, SendPortGroup};
 use persist::storage::named;
 use resilience::{Attempt, Decision, Guard, judged};
-use route::Subscriber;
+use route::{Routing, Subscriber};
 use send::SendChain;
 use transport::Transport;
 use xcore::Failure;
 
+use crate::budget::{Ceiling, Lane};
 use crate::departure::{Departed, said};
 use crate::linked::RetryGuard;
 use crate::sequence::{Point, PointKind};
@@ -135,6 +143,20 @@ impl Sends {
         }
     }
 
+    /// Whether `to` takes large Messages: a Send Port switched on, or a
+    /// Send Port Group every Port of which is (`configure::takes_large`).
+    #[must_use]
+    pub fn takes_large(&self, to: &Subscriber) -> bool {
+        configure::takes_large(to, &self.ports, &self.groups)
+    }
+
+    /// The lane every Message bound for `to` is sent in: the large lane
+    /// where it takes large Messages, small ones too (open problem 256).
+    #[must_use]
+    pub fn lane(&self, to: &Subscriber) -> Lane {
+        Lane::of(self.takes_large(to))
+    }
+
     /// Where `to` is sent on this node.
     #[must_use]
     pub fn to<'a>(&'a self, to: &'a Subscriber) -> Destination<'a> {
@@ -227,6 +249,32 @@ impl Sends {
     }
 }
 
+/// `routing` of a Message of `length` bytes: where it is over `ceiling`, a
+/// large Message, every match at a destination `takes` says takes no large
+/// Messages is declined, in words naming it and the switch it lacks
+/// ([`Ceiling::taken_by`]), so one no such destination takes is a Dead
+/// Message saying why — never a send that fails halfway (open problem 256).
+/// The one rule, for a receive cycle's routing, a Work Process's and a
+/// Replay's.
+#[must_use]
+pub fn large_only(
+    routing: Routing,
+    length: u64,
+    ceiling: Ceiling,
+    takes: impl Fn(&Subscriber) -> bool,
+) -> Routing {
+    if length <= ceiling.bytes() {
+        return routing;
+    }
+    routing.declining(|to| {
+        if takes(to) {
+            return None;
+        }
+        let over = ceiling.taken_by(length, &destination_words(to)).err()?;
+        Some(over.to_string())
+    })
+}
+
 /// The queue in the Ledger where the Messages bound for `to` in the cluster
 /// at `cluster` (`xmip:///<cluster>`) wait until they are sent: found by
 /// the name-based identifier of `<cluster>/<kind>/<name>`, the same on
@@ -288,6 +336,7 @@ mod tests {
     use route::Subscriber;
 
     use super::{Sends, guards};
+    use crate::budget::{Ceiling, Lane};
     use crate::departure::Departed;
 
     /// The retry guard, as a program links it.
@@ -309,6 +358,7 @@ mod tests {
             demote: None,
             debatch: None,
             requires: Vec::new(),
+            allow_large_message: false,
         }
     }
 
@@ -381,6 +431,69 @@ mod tests {
         assert_eq!(
             refused,
             ["the Send Port 'Out' states a retry, and this node carries no retry guard"]
+        );
+    }
+
+    /// A Message over the ceiling matches only a destination that takes
+    /// large Messages: a Send Port switched, or a Group whose every Port is;
+    /// every other match is declined in words, so one nothing takes is a
+    /// Dead Message saying why (open problem 256). At the ceiling, routing
+    /// is as it was.
+    #[test]
+    fn a_large_message_matches_only_a_destination_taking_large_messages() {
+        let mut archive = out(None);
+        archive.name = "Archive".to_string();
+        archive.allow_large_message = true;
+        let sends = Sends {
+            ports: vec![out(None), archive],
+            groups: vec![configure::SendPortGroup {
+                name: "Both".to_string(),
+                send_ports: vec!["Out".to_string(), "Archive".to_string()],
+                correlation: None,
+            }],
+            ..Sends::default()
+        };
+        let everything = |name: &str, to: Subscriber| {
+            route::Subscription::new(name, to, expression::Expression::everything())
+        };
+        let subscriptions = [
+            everything("out", Subscriber::SendPort("Out".to_string())),
+            everything("archive", Subscriber::SendPort("Archive".to_string())),
+            everything("both", Subscriber::SendGroup("Both".to_string())),
+        ];
+        let ceiling = Ceiling::of(1000);
+        let routed = |length: u64| {
+            let routing = route::publish(&route::Promoted::new(), &subscriptions);
+            super::large_only(routing, length, ceiling, |to| sends.takes_large(to))
+        };
+
+        let at = routed(1000);
+        assert_eq!(at.destinations().len(), 3, "at the ceiling, every match");
+
+        let over = routed(1001);
+        assert_eq!(
+            over.destinations(),
+            vec![&Subscriber::SendPort("Archive".to_string())]
+        );
+        let words = |to: &str| {
+            format!(
+                "1001 bytes is over the 1000 bytes {to} takes: it takes no large Messages \
+                 (allow_large_message; [tuning] whole_chunks)"
+            )
+        };
+        let (port, group) = (
+            words("the Send Port 'Out'"),
+            words("the Send Port Group 'Both'"),
+        );
+        assert_eq!(
+            over.declines(),
+            vec![("out", port.as_str()), ("both", group.as_str())]
+        );
+        let lane = |port: &str| sends.lane(&Subscriber::SendPort(port.to_string()));
+        assert_eq!(
+            (lane("Out"), lane("Archive")),
+            (Lane::Small, Lane::Large),
+            "a Port's lane is its own, whatever a Message's size"
         );
     }
 }

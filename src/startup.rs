@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use authenticate::Authenticator;
 use configure::ConfiguredLocation;
+use node::Stage;
 use route::{CONTEXT, Gathering, Source, split};
 use transport::{Guard, NodeLocation, NodeStart, Pinned, Secured};
 use xcore::Secrets;
@@ -23,6 +24,8 @@ use crate::parties::Parties;
 use crate::receiving::{ReceiveGate, Receiving};
 use crate::running::publication::location;
 use crate::sending::{SendGuards, Sending, Sends};
+
+mod large;
 
 /// What startup phase 3 found the configuration needs of what was linked.
 pub(crate) struct Checked {
@@ -75,8 +78,9 @@ pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Ve
         Parties::default()
     });
     let mut gates = Vec::new();
-    // What a step holding a Message whole takes at each Location: the
-    // node's ceiling (`[tuning] whole_chunks`, else its byte budget).
+    // The node's ceiling (`[tuning] whole_chunks`, else its byte budget):
+    // what each Location takes of one Message, unless it takes large ones,
+    // and what a step holding a Message whole takes at any of them.
     let ceiling = crate::budget::Ceiling::node(&tree.tuning);
     for location in &tree.receive_locations_to_start {
         match ReceiveGate::of(location, &authenticators, &tree.parties) {
@@ -85,6 +89,7 @@ pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Ve
                     gate.port = port;
                     gate.points = points;
                     gate.ceiling = ceiling;
+                    gate.lane = tree.lane(Stage::Receive, &location.name);
                     gates.push(gate);
                 }
                 Err(why) => problems.push(why),
@@ -115,6 +120,10 @@ pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Ve
             .refusals()
             .map(|refused| format!("a Subscription's filter cannot be read: {refused}")),
     );
+    problems.extend(large::keyed_whole(
+        &large::large_points((&gates, &destinations), tree),
+        &gathering,
+    ));
 
     // A Send Port stating `retry` where the program linked no retry guard
     // is refused now, not at its first failed try.
@@ -358,19 +367,18 @@ pub(crate) fn open(
         })
         .collect();
 
+    let sends = Sends {
+        locations,
+        groups: tree.send_port_groups.clone(),
+        ports: tree.designed_send_ports.clone(),
+        points: crate::sequence::destinations(tree)
+            .map_err(|why| why.join("; "))
+            .unwrap_or_default(),
+        guards,
+    };
+    problems.extend(large::gathering_large(&sends));
     if problems.is_empty() {
-        Ok((
-            receiving,
-            Sends {
-                locations,
-                groups: tree.send_port_groups.clone(),
-                ports: tree.designed_send_ports.clone(),
-                points: crate::sequence::destinations(tree)
-                    .map_err(|why| why.join("; "))
-                    .unwrap_or_default(),
-                guards,
-            },
-        ))
+        Ok((receiving, sends))
     } else {
         Err(problems)
     }
