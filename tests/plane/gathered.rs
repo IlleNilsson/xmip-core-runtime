@@ -213,7 +213,7 @@ fn a_member_lost_or_out_of_reach_does_not_answer_and_one_stopped_in_order_says_s
     let view = gatherer.gathered();
 
     let out_of_reach = leaf(&view, 1, "reached").expect("said at once");
-    assert_eq!(out_of_reach.health, Health::Exhausted);
+    assert_eq!(out_of_reach.health, Health::Done);
     assert_eq!(
         out_of_reach.evidence,
         format!("{AT}, did not answer: this process holds no surface on it")
@@ -230,10 +230,10 @@ fn a_member_lost_or_out_of_reach_does_not_answer_and_one_stopped_in_order_says_s
 
     listener.stop();
     let lost = until(&gatherer, view, |one| {
-        leaf(one, 0, "reached").is_some_and(|reached| reached.health == Health::Exhausted)
+        leaf(one, 0, "reached").is_some_and(|reached| reached.health == Health::Done)
     });
     let reached = leaf(&lost, 0, "reached").expect("its reach said");
-    assert_eq!(reached.health, Health::Exhausted, "{}", reached.evidence);
+    assert_eq!(reached.health, Health::Done, "{}", reached.evidence);
     assert!(
         reached
             .evidence

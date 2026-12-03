@@ -135,7 +135,10 @@ fn reached_says_where_a_member_answered_why_it_did_not_and_when_it_stopped() {
     assert_eq!(answered.observed_unix_nanos, 9, "stated when it is stated");
 
     let silent = reached(&root, &heard(0, Said::Nothing("gone".to_string())), 9);
-    assert_eq!((silent.health, silent.severity), (Health::Exhausted, 0));
+    assert_eq!(
+        (silent.health, silent.severity),
+        (Health::Done, Health::Done.severity())
+    );
     assert_eq!(silent.evidence, format!("{AT}, did not answer: gone"));
 
     let stopped = reached(&root, &heard(0, Said::Stopped(MIDNIGHT)), 9);
@@ -273,7 +276,7 @@ fn the_view_is_every_member_merged_rolled_up_and_drawn_by_role() {
         .iter()
         .find(|one| one.id == writes)
         .expect("still related");
-    assert_eq!(troubled.state, Health::Exhausted, "{}", troubled.evidence);
+    assert_eq!(troubled.state, Health::Done, "{}", troubled.evidence);
     assert!(
         troubled
             .evidence

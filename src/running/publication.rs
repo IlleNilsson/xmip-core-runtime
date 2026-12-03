@@ -135,7 +135,7 @@ impl Running {
             snapshot.record_health(HealthRecord {
                 scope,
                 health,
-                severity: severity(health),
+                severity: health.severity(),
                 evidence,
                 observed_unix_nanos: now,
             });
@@ -285,18 +285,6 @@ impl Running {
                 observed_unix_nanos: now,
             });
         }
-    }
-}
-
-/// The severity a record of `health` carries: none while Fine, a start's
-/// under way — a standby copying or catching up — a deliberate hold's, and
-/// the pain's.
-const fn severity(health: Health) -> u8 {
-    match health {
-        Health::Fine => 0,
-        Health::Working => 20,
-        Health::Paused => 30,
-        _ => 90,
     }
 }
 
@@ -462,7 +450,10 @@ mod tests {
         let (standing, evidence) = out_standing(blocked);
         assert_eq!(standing, (Health::Done, BLOCKED_SEVERITY));
         assert!(evidence.contains("blocked behind them"), "{evidence}");
-        assert!(BLOCKED_SEVERITY > severity(Health::Done), "the worst first");
+        assert!(
+            BLOCKED_SEVERITY > Health::Done.severity(),
+            "the worst first"
+        );
     }
 
     #[test]
@@ -476,7 +467,7 @@ mod tests {
         let (standing, evidence) = out_standing(unconfirmed.clone());
         assert_eq!(
             standing,
-            (Health::Done, severity(Health::Done)),
+            (Health::Done, Health::Done.severity()),
             "a flat-out error"
         );
         assert!(

@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use node::Stage;
 use observe::Health;
 
-use super::severity;
 use crate::budget::Lane;
 use crate::send_step::PortFigures;
 
@@ -43,7 +42,7 @@ pub(super) fn stage_records(
     failures: &[(String, String)],
     figures: &BTreeMap<String, PortFigures>,
 ) -> Vec<StageRecord> {
-    let fine = (Health::Fine, severity(Health::Fine));
+    let fine = (Health::Fine, Health::Fine.severity());
     let mut records: Vec<StageRecord> = locations
         .iter()
         .map(|(stage, beneath, location, lane)| {
@@ -51,7 +50,7 @@ pub(super) fn stage_records(
             // beneath that Port (`ExecutionTree::beneath`).
             let scope = format!("{node}/{}/{beneath}", stage.name());
             match failures.iter().find(|(name, _)| name == &location.name) {
-                Some((_, why)) => (scope, (Health::Done, severity(Health::Done)), why.clone()),
+                Some((_, why)) => (scope, (Health::Done, Health::Done.severity()), why.clone()),
                 None => (scope, fine, started(location, *lane)),
             }
         })
@@ -61,7 +60,7 @@ pub(super) fn stage_records(
         let unread = sent.unread.is_some();
         let mood = match (sent.failing, sent.blocked, sent.unconfirmed) {
             (0, _, 0) if !unread => fine,
-            (0, _, _) | (_, false, _) => (Health::Done, severity(Health::Done)),
+            (0, _, _) | (_, false, _) => (Health::Done, Health::Done.severity()),
             (_, true, _) => (Health::Done, BLOCKED_SEVERITY),
         };
         match records.iter_mut().find(|(at, _, _)| *at == scope) {

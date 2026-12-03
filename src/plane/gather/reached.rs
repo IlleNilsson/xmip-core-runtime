@@ -6,9 +6,13 @@
 //! for each relation's mood (`observe::topology::relate`). Until
 //! 2026-11-13 the System Tests' roll held it (ADR-0028 and ADR-0052,
 //! amendments 2026-11-13).
+//!
+//! A member that did not answer is Done, as ADR-0041 has it: no answer is
+//! a fault to find, not a load to carry, and more capacity would hide it.
+//! Until 2026-12-03 it was said Exhausted (ADR-0041, amendment
+//! 2026-12-03; ADR-0076).
 
 use codec::civil::CivilTime;
-use observe::snapshot::PAUSED_SEVERITY;
 use observe::topology::draw::joined;
 use observe::{Health, HealthRecord};
 
@@ -18,28 +22,25 @@ use super::gathered::{Heard, Said};
 const REACHED: &str = "reached";
 
 /// What `<root>/node/<member>/reached` says of `heard` at `now`: Fine at
-/// where it is reached where it published; Exhausted, the same place and
-/// why, where it did not answer; Paused, a deliberate stop, where it
-/// stopped in order, and when, as RFC 3339.
+/// where it is reached where it published; Done, the same place and why,
+/// where it did not answer; Paused, a deliberate stop, where it stopped in
+/// order, and when, as RFC 3339. Each carries the severity a node's own
+/// record of its mood carries.
 #[must_use]
 pub fn reached(root: &str, heard: &Heard, now: i64) -> HealthRecord {
-    let (health, severity, evidence) = match &heard.said {
-        Said::Published { .. } => (Health::Fine, 0, heard.at.clone()),
-        Said::Nothing(why) => (
-            Health::Exhausted,
-            0,
-            format!("{}, did not answer: {why}", heard.at),
-        ),
+    let (health, evidence) = match &heard.said {
+        Said::Published { .. } => (Health::Fine, heard.at.clone()),
+        Said::Nothing(why) => (Health::Done, format!("{}, did not answer: {why}", heard.at)),
         Said::Stopped(at) => {
             let when = CivilTime::from_unix_nanos(i128::from(*at)).rfc3339();
             let evidence = format!("{}, stopped in order at {when}", heard.at);
-            (Health::Paused, PAUSED_SEVERITY, evidence)
+            (Health::Paused, evidence)
         }
     };
     HealthRecord {
         scope: joined(&[root, "/node/", &heard.node, "/", REACHED]),
         health,
-        severity,
+        severity: health.severity(),
         evidence,
         observed_unix_nanos: now,
     }
