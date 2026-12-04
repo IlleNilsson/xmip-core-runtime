@@ -21,7 +21,8 @@ use crate::node::{linked, node, path_text, written};
 /// `running`'s publication written where it publishes, as its program
 /// writes it.
 fn published(running: &Running) {
-    let publication = running.publication("xmip-service", &mut Window::new());
+    let kept = (&mut Window::new(), &mut running.sustained());
+    let publication = running.publication("xmip-service", kept);
     publication
         .write(&running.data().join(SNAPSHOT))
         .expect("published");

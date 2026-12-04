@@ -37,6 +37,8 @@
 //! large_threads = 4                           # budget::LARGE_THREADS
 //! large_chunks_per_thread = 16                # budget::LARGE_CHUNKS_PER_THREAD
 //! stream_stall = "100ms"                      # stream_share::STREAM_STALL
+//! pressure_window = "1m"                     # observe's pressure::WINDOW
+//! exhausted_share = 90                        # observe's pressure::EXHAUSTED_SHARE
 //! storage_timeout = "5s"                      # persist's client::TIMEOUT
 //! storage_pass_over = "5s"                    # persist's client::PASS_OVER
 //! storage_beat = "100ms"                      # persist's standby::BEAT
@@ -121,6 +123,10 @@ pub struct Tuning {
     /// of it.
     pub large_chunks_per_thread: usize,
     pub stream_stall: Duration,
+    /// How long pressure must last to be strain (`observe::pressure`).
+    pub pressure_window: Duration,
+    /// The share of its most, in percent, a resource is at its most at.
+    pub exhausted_share: usize,
     pub storage_timeout: Duration,
     pub storage_pass_over: Duration,
     pub storage_beat: Duration,
@@ -218,6 +224,8 @@ impl Tuning {
             large_threads: count("large_threads"),
             large_chunks_per_thread: count("large_chunks_per_thread"),
             stream_stall: duration("stream_stall"),
+            pressure_window: duration("pressure_window"),
+            exhausted_share: count("exhausted_share"),
             storage_timeout: duration("storage_timeout"),
             storage_pass_over: duration("storage_pass_over"),
             storage_beat: duration("storage_beat"),
@@ -298,6 +306,16 @@ impl Tuning {
             kept: self.storage_kept,
             unwaited: self.storage_unwaited,
             writer_kept: self.storage_writer_kept,
+        }
+    }
+
+    /// The window pressure is read across and the share at which a
+    /// resource is at its most (ADR-0076 clause 2).
+    #[must_use]
+    pub fn pressure(&self) -> observe::Limits {
+        observe::Limits {
+            window: self.pressure_window,
+            exhausted_share: u8::try_from(self.exhausted_share).unwrap_or(100),
         }
     }
 
@@ -448,6 +466,16 @@ mod tests {
         assert_eq!(tuning.work(), (tuning.send(), crate::work_step::WORK_SCAN));
         assert_eq!(tuning.failed_window, FAILED_WINDOW);
         assert_eq!(tuning.stream_stall, crate::stream_share::STREAM_STALL);
+        assert_eq!(tuning.pressure(), observe::Limits::default());
+        let said = read("pressure_window = \"5m\"\nexhausted_share = 75").expect("read");
+        assert_eq!(
+            (said.pressure().window, said.pressure().exhausted_share),
+            (Duration::from_secs(300), 75)
+        );
+        assert!(
+            read("exhausted_share = 101").is_err(),
+            "a share is at most all"
+        );
         assert_eq!(
             tuning.node_receive().most,
             NODE_RECEIVE_THREADS_PER_HARDWARE_THREAD * crate::pool::hardware_threads()

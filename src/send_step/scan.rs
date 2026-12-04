@@ -146,7 +146,7 @@ fn scanning(
             // The pool is full: the rest waits unclaimed, read again
             // once a place frees, so nothing claimed lapses behind a
             // backlog and nothing waits in memory.
-            step.starve(queue);
+            step.starve(queue, Some((lane, crate::pressure::since(&held))));
             return (found, false);
         }
         step.lock().taking.insert(id, lane);

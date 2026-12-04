@@ -126,7 +126,8 @@ file = { workspace = true, optional = true }
 codec = { workspace = true, optional = true }
 
 # A directory watch (`directory_watch`): a change notification and the
-# event that ends its wait. The local operate endpoint's pipe on Windows is
+# event that ends its wait; the room left on a volume (`pressure::room`).
+# The local operate endpoint's pipe on Windows is
 # `net::pipe`'s (ADR-0014, amendment 2026-10-21).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"], optional = true }
@@ -143,9 +144,10 @@ windows-service = { version = "0.8", optional = true }
 # the phone's (iOS) never compiles `nix`'s socket module, which names
 # macOS-only constants on every Apple target. A directory watch
 # (`directory_watch`) waits on inotify on Linux and kqueue elsewhere,
-# through `nix`'s safe calls.
+# through `nix`'s safe calls, and the room left where a node keeps its
+# files is read by `statvfs` (`pressure::room`).
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["socket", "user", "inotify", "event", "poll"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["socket", "user", "inotify", "event", "poll", "fs"], optional = true }
 
 [dev-dependencies]
 # This crate with its `test-support`, so the integration tests (tests/) take

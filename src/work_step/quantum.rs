@@ -255,7 +255,7 @@ impl Offering<'_, '_, '_> {
             if !self.seen.insert(held.hold.journey) {
                 continue;
             }
-            let owning = match runtime.work.admit(held.hold.journey, at, self.share) {
+            let owning = match runtime.work.admit(&held, at, self.share) {
                 Admitted::Turn(owning) => owning.of(queued),
                 // In a turn here: one its read brought is that turn's; one
                 // handed over was kept again by that turn, whose place is

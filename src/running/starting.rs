@@ -141,6 +141,7 @@ impl Running {
         let stopping = Arc::new(Stopping::default());
         let received = receiving.iter().map(|one| one.configured.name.as_str());
         let tally = Arc::new(Tally::of(received, &tree.subscriptions));
+        let budget = Arc::new(NodeBudget::of(&tree.tuning));
         let served = Served {
             storage: Arc::clone(storage.storage()),
             chunk: storage.chunk(),
@@ -153,12 +154,13 @@ impl Running {
             sends,
             send: Arc::clone(&send),
             work: Arc::clone(&work),
-            budget: NodeBudget::of(&tree.tuning),
+            budget: Arc::clone(&budget),
             receiving,
             clock: Arc::clone(&clock),
         };
 
         Ok(Self {
+            budget,
             node_capabilities,
             short_name: tree.service.short_name,
             cluster: tree.service.cluster_name,

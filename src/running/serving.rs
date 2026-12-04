@@ -43,7 +43,8 @@ pub(super) struct Served {
     pub(super) pickup: Arc<Pickup>,
     pub(super) send: Arc<SendStep>,
     pub(super) work: Arc<WorkStep>,
-    pub(super) budget: NodeBudget,
+    /// Its budgets and its pools' gauges, which its publication reads too.
+    pub(super) budget: Arc<NodeBudget>,
     pub(super) sends: Sends,
     pub(super) receiving: Vec<Receiving>,
     /// The nodes one Clock, which the message path tells time by.

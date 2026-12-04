@@ -1,6 +1,8 @@
 //! What a running node received moving its published drawing over its
 //! publisher's window (ADR-0052 and ADR-0018, amendments 2026-11-10), and
-//! what it publishes it declares (amendment 2026-11-25).
+//! what it publishes it declares (amendment 2026-11-25). Its publisher keeps
+//! the pressure it read too (ADR-0076 clause 2), handed over beside the
+//! window.
 
 use std::time::{Duration, Instant};
 
@@ -34,14 +36,14 @@ fn what_a_running_node_received_moves_its_published_drawing_through_its_publishe
         &format!("node/{name}/receive"),
         Relation::Traffic,
     );
-    let mut window = Window::new();
-    let drawn = |window: &mut Window| {
+    let (mut window, mut sustained) = (Window::new(), running.sustained());
+    let mut drawn = || {
         running
-            .publication("the running tests", window)
+            .publication("the running tests", (&mut window, &mut sustained))
             .topology
             .expect("the node is drawn")
     };
-    let still = drawn(&mut window);
+    let still = drawn();
     assert!(
         still
             .links
@@ -59,7 +61,7 @@ fn what_a_running_node_received_moves_its_published_drawing_through_its_publishe
     // published again until it has.
     let deadline = Instant::now() + Duration::from_secs(5);
     let moved = loop {
-        let drawing = drawn(&mut window);
+        let drawing = drawn();
         let rate = drawing.links.iter().find(|link| link.id == into);
         if rate.is_some_and(|link| link.rate > 0.0) {
             break drawing;

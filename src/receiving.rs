@@ -139,7 +139,9 @@ impl Receiving {
         mut each: impl FnMut(&Carried),
     ) -> Result<(), String> {
         let limits = self.limits;
-        let pool = Pool::new(scope, limits);
+        let resource = format!("receive-pool/{}", self.configured.name);
+        let gauge = runtime.budget.pools.gauge(&resource);
+        let pool = Pool::new(scope, limits, &gauge);
         // Ordered: nothing may be carrying when the transport is asked
         // again. Unordered: up to one less than the pool's most, so the
         // next receive's arrival has a thread.
@@ -164,8 +166,16 @@ impl Receiving {
                     Err(_) => break,
                 }
             }
+            // Unordered, waiting for its pool to free a thread is waiting
+            // for room (ADR-0076 clause 1), from now until one is free;
+            // ordered, it waits for its order, which no room would hasten.
+            let full = !ordered && carrying.count > busy;
+            gauge.asking(full.then(observe::now_unix_nanos));
             while ended.is_ok() && carrying.count > busy {
                 ended = self.settle(&mut each, &told, &mut carrying);
+            }
+            if full {
+                gauge.asking(None);
             }
             if ended.is_err() {
                 break;

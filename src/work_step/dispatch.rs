@@ -48,7 +48,8 @@ pub fn dispatch<'scope, 'env>(
     if step.running.is_empty() {
         return;
     }
-    let pool = Pool::new(scope, step.limits);
+    let gauge = runtime.budget.pools.gauge("work-pool");
+    let pool = Pool::new(scope, step.limits, &gauge);
     // Each queue another node puts a Message in, read at once; the scan of
     // them all stays, at its interval, the bound on one wait.
     let queues: Vec<u128> = step.running.iter().map(|running| running.queue).collect();

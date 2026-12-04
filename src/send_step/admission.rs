@@ -248,11 +248,33 @@ impl SendStep {
     }
 
     /// `queue` holds Messages the pool had no room for: read again as soon
-    /// as a place frees.
-    pub(super) fn starve(&self, queue: u128) {
+    /// as a place frees. `found`, where its read found one: its lane and
+    /// since when it waits, the oldest waiting there now, since the queue
+    /// is read in order; kept until the queue is read whole.
+    pub(super) fn starve(&self, queue: u128, found: Option<(Lane, i64)>) {
         let mut state = self.lock();
         if !state.starved.contains(&queue) {
             state.starved.push(queue);
+        }
+        if let Some(found) = found {
+            state.waiting.insert(queue, found);
+        }
+    }
+
+    /// The pressure on its places in `lane` at `now`: the Messages it holds
+    /// there against its places, the queues holding one with no place, and
+    /// how long the oldest of those has waited (ADR-0076 clause 1). Read
+    /// once a publication, under the lock its figures are read under.
+    pub(crate) fn pressure(&self, lane: Lane, now: i64) -> observe::Pressure {
+        let state = self.lock();
+        let places = self.places(lane).max(1);
+        let waiting = state.waiting.values().filter(|(at, _)| *at == lane);
+        let oldest = waiting.clone().map(|(_, since)| *since).min();
+        observe::Pressure {
+            held: (places - self.room_in(&state, lane)) as u64,
+            most: places as u64,
+            waiting: waiting.count() as u64,
+            waited_ms: oldest.map_or(0, |since| crate::pressure::waited_ms(since, now)),
         }
     }
 }

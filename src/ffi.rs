@@ -36,6 +36,10 @@ pub mod loaded_work_process;
 /// (`xmip_module_probe_v1`; ADR-0012, amendment 2026-11-17).
 #[cfg(feature = "loader")]
 pub mod probed;
+/// The room left where a node keeps its files, as Windows says it
+/// (`crate::pressure::room`; ADR-0076 clause 1).
+#[cfg(all(windows, feature = "node"))]
+pub(crate) mod room;
 /// A module the tests link, which holds its host to the lifecycle every
 /// table begins with and records each call (header section 8).
 #[cfg(all(test, feature = "dynamic-loading"))]

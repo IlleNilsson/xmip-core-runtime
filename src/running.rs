@@ -104,6 +104,9 @@ pub struct Running {
     served: Option<serving::Served>,
     serving: Option<JoinHandle<()>>,
     tally: Arc<Tally>,
+    /// Its budgets and its pools' gauges: the pressure on what it bounds
+    /// (`crate::pressure`; ADR-0076 clause 1).
+    budget: Arc<crate::budget::NodeBudget>,
     /// The nodes the cluster's bindings place a Location on: the only ones
     /// its Storage node draws traffic from and to (`starting::bound_nodes`).
     bound: Vec<String>,

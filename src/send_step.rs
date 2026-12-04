@@ -345,6 +345,10 @@ struct State {
     /// Queues holding Messages the pool had no room for, read again once a
     /// place frees.
     starved: Vec<u128>,
+    /// By queue, the lane of a Message found with no place and since when
+    /// it waits (`crate::pressure::since`): kept until a read of the queue
+    /// reaches its end, so a place freed and taken again is no new wait.
+    waiting: HashMap<u128, (Lane, i64)>,
     /// Read at their place in a queue and found not to be sent —
     /// unreadable, or finished though still in a queue — passed over by
     /// every scan after; one that failed is passed over by its place's mark

@@ -21,6 +21,7 @@
 //! it stayed owned here and every read passed it over until the node
 //! restarted.
 
+use persist::storage::Held;
 use xcore::JourneyId;
 
 use super::quantum::Quantum;
@@ -86,15 +87,18 @@ impl Drop for Owning<'_> {
 }
 
 impl WorkStep {
-    /// `journey`, of the Work Process at `at`, admitted for a turn where the
-    /// pool, and that Work Process's `share` of it, has a place.
-    pub(super) fn admit(&self, journey: JourneyId, at: usize, share: usize) -> Admitted<'_> {
+    /// The Journey of `held`, of the Work Process at `at`, admitted for a
+    /// turn where the pool, and that Work Process's `share` of it, has a
+    /// place; where none has, since when it waits is kept for its pressure.
+    pub(super) fn admit(&self, held: &Held, at: usize, share: usize) -> Admitted<'_> {
+        let journey = held.hold.journey;
         let mut state = self.lock();
         if state.owned.contains(&journey) {
             return Admitted::Held;
         }
         let full = state.owned.len() >= self.limits.most.max(1);
         if full || state.readings[at].held >= share {
+            state.readings[at].waiting = Some(crate::pressure::since(held));
             return Admitted::Full;
         }
         state.owned.insert(journey);
@@ -156,9 +160,28 @@ impl WorkStep {
         }
         if went.starved {
             reading.starve();
+        } else {
+            reading.waiting = None;
         }
         if room {
             reading.freed();
+        }
+    }
+
+    /// The pressure on the Work pool's turns at `now`: the turns it holds
+    /// against its most, the Work Processes holding a Message with no place
+    /// for it, and how long the oldest of those has waited (ADR-0076 clause
+    /// 1). Read once a publication, under the lock its Instances are read
+    /// under.
+    pub(crate) fn pressure(&self, now: i64) -> observe::Pressure {
+        let state = self.lock();
+        let waiting = state.readings.iter().filter_map(|reading| reading.waiting);
+        let oldest = waiting.clone().min();
+        observe::Pressure {
+            held: state.owned.len() as u64,
+            most: self.limits.most.max(1) as u64,
+            waiting: waiting.count() as u64,
+            waited_ms: oldest.map_or(0, |since| crate::pressure::waited_ms(since, now)),
         }
     }
 
@@ -208,8 +231,9 @@ mod tests {
     use std::time::Duration;
 
     use persist::fixture::Memory;
+    use persist::storage::Hold;
     use persist::storage::{Embedded, XmipStorage};
-    use secret::{Held, KekName};
+    use secret::KekName;
 
     use super::super::reading::{Reading, Went};
     use super::*;
@@ -234,7 +258,7 @@ mod tests {
     /// A step of a pool of `most` places, one Work Process's queue being
     /// read from the start.
     fn step(most: usize) -> WorkStep {
-        let keys = Held::new(secret::fixture::Memory::default());
+        let keys = secret::Held::new(secret::fixture::Memory::default());
         let kek = KekName::new("storage").expect("a name");
         let node = Embedded::open(
             Memory::default(),
@@ -270,6 +294,21 @@ mod tests {
         }
     }
 
+    /// The Message of the Journey `id`, held at `held_unix_nanos`.
+    fn held(id: u128, held_unix_nanos: u64) -> Held {
+        Held {
+            sequence: 0,
+            hold: Hold {
+                queue: 1,
+                journey: JourneyId::new(id),
+                body: Vec::new(),
+            },
+            held_unix_nanos,
+            failed: false,
+            due_unix_nanos: None,
+        }
+    }
+
     fn reads_on(step: &WorkStep) -> bool {
         step.lock().readings[0].goes_on()
     }
@@ -277,10 +316,21 @@ mod tests {
     #[test]
     fn a_round_that_found_no_place_reads_on_where_its_turns_all_ended_before_it_was_kept() {
         let step = step(2);
-        let ids = [1, 2, 3].map(JourneyId::new);
-        let first = turn(step.admit(ids[0], 0, 2));
-        let second = turn(step.admit(ids[1], 0, 2));
-        assert!(matches!(step.admit(ids[2], 0, 2), Admitted::Full));
+        let ids = [1, 2, 3].map(|id| held(id, 1_000_000_000));
+        let first = turn(step.admit(&ids[0], 0, 2));
+        let second = turn(step.admit(&ids[1], 0, 2));
+        assert!(matches!(step.admit(&ids[2], 0, 2), Admitted::Full));
+        let pressure = step.pressure(4_000_000_000);
+        assert_eq!(
+            (
+                pressure.held,
+                pressure.most,
+                pressure.waiting,
+                pressure.waited_ms
+            ),
+            (2, 2, 1, 3000),
+            "the oldest without a place, waiting since it was held"
+        );
         // Both turns end before the round that admitted them is kept.
         first.ended(false);
         second.ended(false);
@@ -292,12 +342,18 @@ mod tests {
 
         // A round that finds every place held waits, until a turn ends.
         let _ = step.lock().readings[0].reads();
-        let first = turn(step.admit(ids[0], 0, 2));
-        let second = turn(step.admit(ids[1], 0, 2));
+        let first = turn(step.admit(&ids[0], 0, 2));
+        let second = turn(step.admit(&ids[1], 0, 2));
         step.round_went((0, 2), starved());
         assert!(!reads_on(&step), "every place held: it waits for one");
         first.ended(false);
         assert!(reads_on(&step), "a turn ended: it reads on");
         second.ended(false);
+        step.round_went((0, 2), Quantum::default());
+        assert_eq!(
+            step.pressure(4_000_000_000).waiting,
+            0,
+            "a round with room for all"
+        );
     }
 }

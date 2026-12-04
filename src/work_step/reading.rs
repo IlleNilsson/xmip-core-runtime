@@ -63,6 +63,10 @@ pub(super) struct Reading {
     starved: bool,
     /// Its turns admitted and not yet ended.
     pub(super) held: usize,
+    /// Since when the oldest Message it found with no place waits
+    /// (`crate::pressure::since`), until a round of it finds a place for
+    /// all it took up (ADR-0076 clause 1).
+    pub(super) waiting: Option<i64>,
 }
 
 /// What one round does of a queue.

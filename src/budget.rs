@@ -41,11 +41,15 @@ use xcore::lock::Locked;
 
 use xcore::wake::Wake;
 
+use crate::pressure::{Gauge, Pools};
 use crate::tuning::Tuning;
 
 mod ceiling;
+mod held;
 
 pub use ceiling::{Ceiling, Over};
+pub use held::Held;
+use held::Holding;
 
 /// The arrivals the node carries at once across all its Receive Locations
 /// for each of the machine's hardware threads, where the node's `[tuning]
@@ -124,13 +128,15 @@ impl Lane {
 }
 
 /// A quantity held at once — arrivals carried, bytes in memory — at most
-/// `most` of it, and no one charge above its ceiling.
+/// `most` of it, and no one charge above its ceiling; its pressure kept in
+/// a gauge as it changes (`crate::pressure`).
 #[derive(Debug)]
 pub struct Budget {
     most: u64,
     ceiling: Ceiling,
-    held: Mutex<u64>,
+    state: Mutex<Holding>,
     wake: Wake,
+    gauge: Gauge,
 }
 
 impl Budget {
@@ -141,9 +147,17 @@ impl Budget {
         Self {
             most,
             ceiling: Ceiling::of(most),
-            held: Mutex::new(0),
+            state: Mutex::new(Holding::default()),
             wake: Wake::new(),
+            gauge: Gauge::of(most),
         }
+    }
+
+    /// What it holds against its most, and the work waiting for room in it
+    /// since when, read without its lock.
+    #[must_use]
+    pub const fn gauge(&self) -> &Gauge {
+        &self.gauge
     }
 
     /// The same budget answering to `ceiling`: a charge above it refused, one
@@ -168,7 +182,7 @@ impl Budget {
     /// What is held now.
     #[must_use]
     pub fn held(&self) -> u64 {
-        *self.lock()
+        self.lock().held
     }
 
     /// `charge` held, once there is room for it: at once where there is,
@@ -179,11 +193,9 @@ impl Budget {
     /// `charge` is above the ceiling: refused at once, nothing held.
     pub fn hold(&self, charge: u64) -> Result<Held<'_>, Over> {
         self.ceiling.admits(charge)?;
-        let mut held = self.lock();
-        while *held > 0 && *held + charge > self.most {
-            held = self.wake.wait(&self.held, held);
-        }
-        *held += charge;
+        let mut state = self.room(|held| held > 0 && held + charge > self.most);
+        state.held += charge;
+        self.gauge.holds(state.held);
         Ok(Held {
             budget: self,
             charge,
@@ -196,63 +208,44 @@ impl Budget {
     #[must_use]
     pub fn hold_up_to(&self, wanted: u64) -> Held<'_> {
         let wanted = wanted.clamp(1, self.most);
-        let mut held = self.lock();
-        while *held >= self.most {
-            held = self.wake.wait(&self.held, held);
-        }
-        let charge = wanted.min(self.most - *held);
-        *held += charge;
+        let mut state = self.room(|held| held >= self.most);
+        let charge = wanted.min(self.most - state.held);
+        state.held += charge;
+        self.gauge.holds(state.held);
         Held {
             budget: self,
             charge,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, u64> {
-        self.held.locked()
+    /// Its state, once `full` no longer says of what it holds that there is
+    /// no room: at once where there is, otherwise after holders let go, the
+    /// wait counted among those waiting for room in it from its start.
+    fn room(&self, full: impl Fn(u64) -> bool) -> MutexGuard<'_, Holding> {
+        let mut state = self.lock();
+        if full(state.held) {
+            let ticket = state.waiters.arrive(&self.gauge);
+            while full(state.held) {
+                state = self.wake.wait(&self.state, state);
+            }
+            state.waiters.leave(ticket, &self.gauge);
+        }
+        state
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Holding> {
+        self.state.locked()
     }
 
     fn release(&self, charge: u64) {
         if charge == 0 {
             return;
         }
-        let mut held = self.lock();
-        *held = held.saturating_sub(charge);
-        drop(held);
+        let mut state = self.lock();
+        state.held = state.held.saturating_sub(charge);
+        self.gauge.holds(state.held);
+        drop(state);
         self.wake.notify_all();
-    }
-}
-
-/// A charge held from a [`Budget`], let go of when it is dropped.
-#[derive(Debug)]
-pub struct Held<'a> {
-    budget: &'a Budget,
-    charge: u64,
-}
-
-impl<'a> Held<'a> {
-    /// What it holds.
-    #[must_use]
-    pub const fn charge(&self) -> u64 {
-        self.charge
-    }
-
-    /// `charge` of it split off into a hold of its own, at most what it
-    /// holds: one arrival's place out of those a receive was given.
-    #[must_use]
-    pub fn split(&mut self, charge: u64) -> Held<'a> {
-        let charge = charge.min(self.charge);
-        self.charge -= charge;
-        Held {
-            budget: self.budget,
-            charge,
-        }
-    }
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        self.budget.release(self.charge);
     }
 }
 
@@ -289,6 +282,9 @@ pub struct NodeBudget {
     /// The most of one Message a step holds whole on the node, and the
     /// least a large Message is.
     pub ceiling: Ceiling,
+    /// Each of its pools' threads at work against its most, kept as each
+    /// pool is made (ADR-0076 clause 1).
+    pub pools: Pools,
 }
 
 impl NodeBudget {
@@ -325,6 +321,7 @@ impl NodeBudget {
             },
             chunk,
             ceiling,
+            pools: Pools::default(),
         }
     }
 
@@ -384,6 +381,24 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn a_hold_waiting_for_room_is_in_its_gauge_until_it_has_room() {
+        let budget = Budget::new(2);
+        let first = budget.hold(2).expect("room");
+        let read = || budget.gauge().read(observe::now_unix_nanos());
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| budget.hold(1).ok().map(|held| held.charge()));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while read().waiting == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!((read().held, read().most, read().waiting), (2, 2, 1));
+            drop(first);
+            assert_eq!(waiting.join().expect("joined"), Some(1));
+        });
+        assert_eq!((read().held, read().waiting), (0, 0), "let go, none waits");
+    }
 
     #[test]
     fn a_hold_waits_for_room_and_never_lets_more_be_held_than_the_most() {

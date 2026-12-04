@@ -1,6 +1,7 @@
 //! What `[tuning]` may say: each key, its kind, its bounds and its default,
 //! declared once (`super`).
 
+use observe::pressure;
 use persist::storage::{client, standby};
 use schedule::pace::{RECEIVE_BACKOFF, RECEIVE_DRAIN, RECEIVE_POLL, RECEIVE_SWEEP};
 use xcluster::timing;
@@ -175,6 +176,20 @@ pub const TUNING: &Settings = &Settings {
             STREAM_STALL,
             "How long a send taking no chunk of a Stream holds the sends of it ahead back before \
              they leave it behind to read from Storage.",
+        ),
+        duration(
+            "pressure_window",
+            pressure::WINDOW,
+            "How long work must wait for room in a resource the node bounds, arrivals \
+             outrunning completions and the oldest wait growing, before the resource is said \
+             Stressed: pressure sustained, not a queue's depth.",
+        ),
+        count(
+            "exhausted_share",
+            (1, 100),
+            pressure::EXHAUSTED_SHARE as usize,
+            "The share of a resource's most, in percent, it holds when it is at its most: \
+             Stressed and holding this much, it is said Exhausted.",
         ),
         duration(
             "storage_timeout",

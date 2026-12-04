@@ -79,6 +79,8 @@ pub mod pool;
 #[cfg(feature = "node")]
 pub mod presented;
 #[cfg(feature = "node")]
+pub mod pressure;
+#[cfg(feature = "node")]
 mod protection;
 #[cfg(feature = "node")]
 mod queue_watch;

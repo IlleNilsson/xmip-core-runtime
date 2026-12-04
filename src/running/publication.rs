@@ -31,6 +31,10 @@
 //!                            and how many failed wait in its queue: Done
 //!                            while any does, Fine once none does
 //! <node>/process/<name>      each Subscription: Fine, or Paused by whom
+//! <node>/pressure/<resource> each resource it bounds: Fine while nothing
+//!                            waits for room in it, Working while work
+//!                            waits and it keeps up, Stressed or Exhausted
+//!                            from pressure sustained (`crate::pressure`)
 //! ```
 //!
 //! **The Messages that failed** at every Send Port the node sends are
@@ -56,6 +60,9 @@
 //! At each Send Port, `send/<Port>`, what the send step counted there
 //! (`crate::send_step::PortFigures`): Messages sent, Messages failed, and
 //! those retrying; the stage and the node keep only what no Port counted.
+//! At each resource it bounds, its pressure as four levels, and at
+//! `<node>/storage` the Ledger's sync time and the room left where its
+//! Storage files are kept (ADR-0076 clause 1; `pressed`).
 //!
 //! **The topology** is `observe::topology::draw`'s and `party`'s, the one
 //! drawing every publisher calls: the cluster, the node — saying the roles
@@ -82,7 +89,8 @@ use node::Stage;
 use observe::topology::draw;
 use observe::topology::window::Window;
 use observe::{
-    Count, FailedMessages, Health, HealthRecord, PauseState, Publication, Snapshot, now_unix_nanos,
+    Count, FailedMessages, Health, HealthRecord, PauseState, Publication, Snapshot, Sustained,
+    now_unix_nanos,
 };
 
 use std::collections::BTreeMap;
@@ -90,6 +98,7 @@ use std::collections::BTreeMap;
 use super::Running;
 
 mod drawn;
+mod pressed;
 mod staged;
 mod stopped;
 
@@ -124,9 +133,25 @@ impl Running {
 
     /// What the node says of itself now: itself, the process it runs in,
     /// what it declares, each capability loaded, each Location with what it
-    /// is doing, each Subscription with its standing, and what it counted.
+    /// is doing, each Subscription with its standing, what it counted, and
+    /// the pressure on what it bounds, read once: no window behind it, so
+    /// no resource is more than Working (`observe::pressure::sustained`).
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_across(&mut self.sustained())
+    }
+
+    /// The readings of what it bounds a publisher keeps from one
+    /// publication to the next, none yet: across `[tuning]
+    /// pressure_window`, at its `exhausted_share` (ADR-0076 clause 2).
+    #[must_use]
+    pub fn sustained(&self) -> Sustained {
+        Sustained::new(self.tuning.pressure())
+    }
+
+    /// [`Running::snapshot`], each resource's pressure read across what
+    /// `sustained` kept of it.
+    fn snapshot_across(&self, sustained: &mut Sustained) -> Snapshot {
         let now = now_unix_nanos();
         let node = self.location();
         let failures = self.tally.failures();
@@ -232,15 +257,22 @@ impl Running {
             snapshot.record_work_process_instances(instances);
         }
         self.count(&mut snapshot, &node, now);
+        self.pressure(&mut snapshot, &node, (now, sustained));
         snapshot
     }
 
-    /// The node's publication, as `source` publishes it: its
-    /// [`Running::snapshot`] at its location, with the node drawn and what
-    /// moved over it stated by `window`, the one its publisher keeps.
+    /// The node's publication, as `source` publishes it: its snapshot at
+    /// its location, the pressure on what it bounds read across
+    /// `sustained`, with the node drawn and what moved over it stated by
+    /// `window` — both kept by its publisher from one publication to the
+    /// next.
     #[must_use]
-    pub fn publication(&self, source: &str, window: &mut Window) -> Publication {
-        let snapshot = self.snapshot();
+    pub fn publication(
+        &self,
+        source: &str,
+        (window, sustained): (&mut Window, &mut Sustained),
+    ) -> Publication {
+        let snapshot = self.snapshot_across(sustained);
         let placed = self.tally.placed_counts();
         let peers = self.storage.peers();
         let copied = self.storage.followers();

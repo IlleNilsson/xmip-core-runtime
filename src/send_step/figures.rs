@@ -270,9 +270,12 @@ impl SendStep {
     }
 
     /// A whole read of `queue` found only `present`, by Journey and place:
-    /// every place passed over that is gone from it forgotten.
+    /// every place passed over that is gone from it forgotten, and nothing
+    /// in it waits for a place any more.
     pub(crate) fn read_whole(&self, queue: u128, present: &Present) {
-        if let Some(passed) = self.lock().passed.get_mut(&queue) {
+        let mut state = self.lock();
+        state.waiting.remove(&queue);
+        if let Some(passed) = state.passed.get_mut(&queue) {
             passed.retain(|place| present.contains(place));
         }
     }
