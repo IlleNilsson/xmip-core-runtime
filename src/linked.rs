@@ -35,7 +35,7 @@ use xaudit::program_audit::ProgramAudit;
 use xcore::Mechanism;
 use xcore::mechanism::Declared;
 
-pub use technology::{LinkedTransport, Open, Waits, built_on, open};
+pub use technology::{LinkedTransport, Listens, Open, built_on, open};
 
 /// A transport built for one Location: the one kept instance its receives or
 /// sends go through.
@@ -351,6 +351,46 @@ mod tests {
         }
     }
 
+    /// A technology whose Receive Location waits for datagrams, as UDP's,
+    /// syslog's and CoAP's do.
+    struct Datagrams;
+
+    impl Transport for Datagrams {
+        fn name(&self) -> &'static str {
+            "datagrams"
+        }
+        fn directions(&self) -> Directions {
+            Directions::RECEIVE
+        }
+        fn receive_up_to(&self, _most: usize) -> transport::Result<Vec<Arrived>> {
+            Ok(Vec::new())
+        }
+        fn arrivals(&self) -> Arrivals {
+            Arrivals::Unordered("each datagram stands alone")
+        }
+        fn waiting(&self) -> Waiting {
+            Waiting::Waits("it waits for a datagram")
+        }
+        fn listens_over(&self) -> transport::Carrier {
+            transport::Carrier::Udp
+        }
+        fn sending(&self) -> Sending {
+            Sending::Streamed("nothing is held, as nothing is sent")
+        }
+        fn send_from(&self, _target: &str, _outgoing: Outgoing<'_>) -> transport::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Configured for Datagrams {
+        const SETTINGS: &'static Settings = &Settings::none("datagrams");
+        const SCHEMES: &'static [&'static str] = &["datagrams"];
+
+        fn configured(_address: &str, _settings: &Read) -> transport::Result<Self> {
+            Ok(Self)
+        }
+    }
+
     fn at(address: &str) -> ConfiguredLocation {
         ConfiguredLocation {
             name: "Out".to_string(),
@@ -381,5 +421,30 @@ mod tests {
         );
         let tcp = LinkedTransport::of::<TcpTransport>();
         assert_eq!(tcp.target(&at("tcp://host:9000")), "host:9000");
+    }
+
+    #[test]
+    fn a_receive_location_listens_over_what_its_technology_says() {
+        use transport::Carrier;
+        let tcp = LinkedTransport::of::<TcpTransport>();
+        assert_eq!(tcp.listens(&at("tcp://0.0.0.0:9000")), Some(Carrier::Tcp));
+        let datagrams = LinkedTransport::of::<Datagrams>();
+        assert_eq!(
+            datagrams.listens(&at("datagrams://0.0.0.0:5683")),
+            Some(Carrier::Udp),
+            "a Location waiting for datagrams is said to listen over UDP, not TCP"
+        );
+        let brokered = LinkedTransport::of::<Brokered>();
+        assert_eq!(
+            brokered.listens(&at("brokered://host:9092")),
+            None,
+            "a Location that goes to look listens on nothing"
+        );
+        let opened = LinkedTransport::opened_by::<Datagrams>(open::<Datagrams>);
+        assert_eq!(
+            opened.listens(&at("datagrams://0.0.0.0:5683")),
+            Some(Carrier::Udp),
+            "built by a test's own open, it still says what it listens over"
+        );
     }
 }

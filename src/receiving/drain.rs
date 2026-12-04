@@ -20,6 +20,13 @@
 //! receive_drain` from the stop, so senders that never pause cannot hold
 //! the stop. A polled Location's far end keeps what it holds, and a
 //! Location whose far end is told is stopped as before: it loses nothing.
+//!
+//! Whether its far end lets go is learned from what a receive hands over,
+//! so a Location that has handed over nothing yet drains too. Its listener
+//! is bound as its node starts (the owner, 2026-11-16, *Bind at open*), so
+//! callers queue before its first receive; until 2026-12-05 a stop raised
+//! that early closed them away unreceived, the node saying *received 0*
+//! (open problem 84).
 
 use std::time::{Duration, Instant};
 
@@ -32,8 +39,9 @@ use crate::stopping::Stopping;
 pub(super) struct Drain {
     /// The receive waits for what arrives: a polled far end keeps it.
     waits: bool,
-    /// The far end of an arrival handed over let go of it.
-    let_go: bool,
+    /// Whether the far end of an arrival handed over let go of it: `None`
+    /// until a receive hands one over.
+    let_go: Option<bool>,
     /// `[tuning] receive_drain`.
     bound: Duration,
     /// When the drain ends at the latest, from the first receive asked
@@ -48,7 +56,7 @@ impl Drain {
     pub(super) const fn new(waits: bool, bound: Duration) -> Self {
         Self {
             waits,
-            let_go: false,
+            let_go: None,
             bound,
             until: None,
             quiet: false,
@@ -56,12 +64,13 @@ impl Drain {
     }
 
     /// Whether the Location asks its transport again: always until the
-    /// stop is raised; after it, while it drains.
+    /// stop is raised; after it, while it drains — unless what it handed
+    /// over showed a far end that keeps it.
     pub(super) fn asks(&mut self, stopping: &Stopping) -> bool {
         if !stopping.raised() {
             return true;
         }
-        if !self.waits || !self.let_go || self.quiet {
+        if !self.waits || self.let_go == Some(false) || self.quiet {
             return false;
         }
         let until = *self
@@ -73,7 +82,7 @@ impl Drain {
     /// A receive handed over `arrivals`, `let_go` where any's far end let
     /// go of it.
     pub(super) const fn handed(&mut self, let_go: bool) {
-        self.let_go |= let_go;
+        self.let_go = Some(let_go || matches!(self.let_go, Some(true)));
     }
 
     /// A receive ended as `ended`: one asked after the stop that found
@@ -104,10 +113,13 @@ mod tests {
     }
 
     #[test]
-    fn after_the_stop_only_a_waiting_location_whose_far_end_let_go_drains() {
+    fn after_the_stop_a_waiting_location_drains_unless_its_far_end_keeps_what_it_handed_over() {
         let stopping = stopped();
         assert!(!Drain::new(false, RECEIVE_DRAIN).asks(&stopping), "polled");
-        assert!(!Drain::new(true, RECEIVE_DRAIN).asks(&stopping), "told");
+        assert!(
+            Drain::new(true, RECEIVE_DRAIN).asks(&stopping),
+            "nothing handed over yet: callers queued before its first receive"
+        );
         let mut polled = Drain::new(false, RECEIVE_DRAIN);
         polled.handed(true);
         assert!(!polled.asks(&stopping));

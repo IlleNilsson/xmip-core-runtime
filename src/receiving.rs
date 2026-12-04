@@ -93,8 +93,8 @@ impl Receiving {
     /// **What the transport declares decides the order**
     /// (`transport::Arrivals`). Ordered arrivals — a cursor, a queue
     /// settled in order, a poll that reads again what is not yet told —
-    /// are told in the order they came, every one before the transport is
-    /// asked again. Unordered ones — each connection, request or datagram
+    /// are told in the order they came, and `each` hears them in it, every
+    /// one before the transport is asked again. Unordered ones — each connection, request or datagram
     /// its own — are not waited on: the transport is asked again at once,
     /// and they are carried side by side up to the pool's most, so two
     /// senders never wait on each other and their Ledger writes share a

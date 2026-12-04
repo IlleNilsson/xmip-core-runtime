@@ -18,6 +18,12 @@ use crate::outcome::Arrived;
 /// Location settles the arrival as failed — never left waiting for a
 /// telling that will not come, which held its receives and its node's
 /// stop for good until 2026-10-03.
+///
+/// Where its arrival has a turn, both are told in it, so the Location
+/// settles a receive's ordered arrivals in the order their far ends were
+/// told. Until 2026-12-05 the settling was sent once the turn had passed,
+/// and a loaded machine could settle the arrival after first (open
+/// problem 289).
 pub(super) struct Telling {
     pub(super) tell: Option<mpsc::Sender<(Carried, transport::Result<()>)>>,
     pub(super) ticket: Option<Ticket>,
@@ -25,16 +31,31 @@ pub(super) struct Telling {
 }
 
 impl Telling {
-    /// The cycle `carried` ended, its far end told and its settling sent.
+    /// The cycle `carried` ended: its far end told and its settling sent.
     pub(super) fn told(mut self, carried: Carried) {
-        let told = self.acknowledge(verdict(&carried));
-        if let Some(tell) = self.tell.take() {
-            let _ = tell.send((carried, told));
+        self.settle(verdict(&carried), carried);
+    }
+
+    /// The far end told `verdict` and the Location `carried`, in this
+    /// arrival's turn where it has one. The settling is taken only once
+    /// the far end is told, so an acknowledgement that panics leaves it
+    /// for the drop to send.
+    fn settle(&mut self, verdict: Verdict, carried: Carried) {
+        let ticket = self.ticket.take();
+        let settle = || {
+            let told = self.acknowledge(verdict);
+            if let Some(tell) = self.tell.take() {
+                let _ = tell.send((carried, told));
+            }
+        };
+        match ticket {
+            Some(ticket) => ticket.in_turn(settle),
+            None => settle(),
         }
     }
 
-    /// The far end told `verdict` in its turn, once: the acknowledgement is
-    /// taken before it is given, so one that panics is not given again.
+    /// The far end told `verdict`, once: the acknowledgement is taken
+    /// before it is given, so one that panics is not given again.
     ///
     /// Telling it is the transport's I/O with its far end — a file deleted
     /// from its drop directory, a reply on a connection — as its Stream's
@@ -45,20 +66,15 @@ impl Telling {
         let Some(acknowledgement) = self.acknowledgement.take() else {
             return Ok(());
         };
-        let tell = || on_io(|| acknowledgement.acknowledge(verdict));
-        match self.ticket.take() {
-            Some(ticket) => ticket.in_turn(tell),
-            None => tell(),
-        }
+        on_io(|| acknowledgement.acknowledge(verdict))
     }
 }
 
 impl Drop for Telling {
     fn drop(&mut self) {
-        let Some(tell) = self.tell.take() else {
+        if self.tell.is_none() {
             return;
-        };
-        let told = self.acknowledge(Verdict::Failed);
+        }
         let reason = "its carrying thread panicked before the receive cycle ended";
         let carried = Carried {
             arrived: Arrived::Failed {
@@ -67,6 +83,6 @@ impl Drop for Telling {
             held: 0,
             journeys: Vec::new(),
         };
-        let _ = tell.send((carried, told));
+        self.settle(Verdict::Failed, carried);
     }
 }

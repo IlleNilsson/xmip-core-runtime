@@ -11,7 +11,11 @@
 //! Here the backlog is filled while the Location's serve is held inside a
 //! receive, and the stop is raised before that receive returns, so what is
 //! queued at the stop is known on every machine rather than left to how
-//! fast one runs.
+//! fast one runs. And it is filled, and the stop raised, before the
+//! Location's first receive, as a loaded machine has a node's stop come
+//! before its Location first asks (open problem 84): until 2026-12-05 the
+//! Location learned that its far end lets go only from what it had handed
+//! over, so nothing was drained.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,4 +171,33 @@ fn a_stop_takes_every_connection_already_queued_at_the_listener() {
     // The drain ends at the first receive that finds nothing: one wait of
     // the Location's own, not a timeout of the runtime's.
     assert!(took < Duration::from_secs(2), "draining took {took:?}");
+}
+
+#[test]
+fn a_stop_raised_before_the_first_receive_takes_every_connection_queued() {
+    let at = directory("drained-unasked");
+    let storage = test_node(&at.join("node"));
+    let stopping = Stopping::default();
+    let address = net::fixture::unheld().to_string();
+    let tcp = TcpTransport::new(address.clone()).timing_out_after(WAIT);
+    tcp.listening().expect("listens");
+    for queued in 0..QUEUED {
+        deliver(&address, format!("queued {queued}").as_bytes());
+    }
+    stopping.raise();
+    let told = Mutex::new(0_usize);
+    on_runtime(&storage, CHUNK, |runtime, pickup, gate| {
+        let location = location("tcp://in", Box::new(tcp), gate);
+        until_stopped(&location, (runtime, pickup), &stopping, |_| {
+            *told.lock().expect("lock") += 1;
+        })
+        .expect("the Location stopped when asked");
+    });
+
+    assert_eq!(
+        told.into_inner().expect("lock"),
+        QUEUED,
+        "every connection queued before the stop is received and judged, though the \
+         Location had asked nothing before it"
+    );
 }

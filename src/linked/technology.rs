@@ -5,7 +5,7 @@
 //! presents.
 
 use configure::ConfiguredLocation;
-use transport::{Configured, Frame};
+use transport::{Carrier, Configured, Frame, Waiting};
 use xcore::settings::{Applies, Given, Settings};
 
 use super::{OnNode, Opened};
@@ -23,25 +23,24 @@ pub struct LinkedTransport {
     own_target: fn(&str) -> &str,
     frames: &'static [Frame],
     open: Open,
-    waits: Waits,
+    listens: Listens,
 }
 
-/// Whether a Receive Location of a technology, at an address and with its
-/// settings, waits for what is sent to it rather than going to look.
-pub type Waits = fn(&str, &[(String, Given)]) -> bool;
+/// What a Receive Location of a technology, at an address and with its
+/// settings, listens over where it waits for what is sent to it, or `None`
+/// where it goes to look.
+pub type Listens = fn(&str, &[(String, Given)]) -> Option<Carrier>;
 
 impl LinkedTransport {
     /// The technology `T`, as its own declaration and constructor say.
     #[must_use]
     pub fn of<T: Configured + Send + Sync + 'static>() -> Self {
-        Self {
-            waits: waits::<T>,
-            ..Self::opened_by::<T>(open::<T>)
-        }
+        Self::opened_by::<T>(open::<T>)
     }
 
-    /// The technology `T`, as its own declaration says, built by `open`
-    /// and said to wait for what is sent to it.
+    /// The technology `T`, as its own declaration says, built by `open`.
+    /// What a Receive Location of it listens over is still what `T` says
+    /// of itself, built as the Location is entered.
     #[must_use]
     pub fn opened_by<T: Configured>(open: Open) -> Self {
         Self {
@@ -50,7 +49,7 @@ impl LinkedTransport {
             own_target: T::own_target,
             frames: T::FRAMES,
             open,
-            waits: always,
+            listens: listens::<T>,
         }
     }
 
@@ -107,27 +106,26 @@ impl LinkedTransport {
         (self.open)(&location.address, side, &location.settings.given(), on)
     }
 
-    /// Whether a Receive Location of it at `location` waits for what is
-    /// sent to it — listens — rather than going to look, as the technology
-    /// says of itself (`transport::Waiting`): what an environment opens its
-    /// firewall for. One it refuses to build is said to, so nothing a
+    /// What a Receive Location of it at `location` listens over, where it
+    /// waits for what is sent to it rather than going to look, as the
+    /// technology says of itself (`transport::Waiting`,
+    /// `transport::Transport::listens_over`): what an environment opens its
+    /// firewall for, TCP or UDP. `None` where it goes to look. One it
+    /// refuses to build is said to listen over TCP, so nothing a
     /// configuration might listen on goes unsaid.
     #[must_use]
-    pub fn waits(&self, location: &ConfiguredLocation) -> bool {
-        (self.waits)(&location.address, &location.settings.given())
+    pub fn listens(&self, location: &ConfiguredLocation) -> Option<Carrier> {
+        (self.listens)(&location.address, &location.settings.given())
     }
 }
 
-/// Whether `T`, built for a Receive Location at `address`, waits.
-fn waits<T: Configured + Send + Sync + 'static>(address: &str, given: &[(String, Given)]) -> bool {
-    T::open(address, Applies::Receive, given).map_or(true, |built| {
-        matches!(built.waiting(), transport::Waiting::Waits(_))
+/// What `T`, built for a Receive Location at `address`, listens over: TCP
+/// where it refuses to be built, so nothing a configuration might listen on
+/// goes unsaid.
+fn listens<T: Configured>(address: &str, given: &[(String, Given)]) -> Option<Carrier> {
+    T::open(address, Applies::Receive, given).map_or(Some(Carrier::Tcp), |built| {
+        matches!(built.waiting(), Waiting::Waits(_)).then(|| built.listens_over())
     })
-}
-
-/// Said to wait, where nothing else is known.
-const fn always(_: &str, _: &[(String, Given)]) -> bool {
-    true
 }
 
 /// `T` built from a Location and given its node ([`built_on`]); public so a
