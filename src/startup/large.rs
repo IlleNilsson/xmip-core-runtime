@@ -173,6 +173,7 @@ mod tests {
             debatch: None,
             requires: Vec::new(),
             allow_large_message: large,
+            party: None,
         };
         let far = || FarEnd::answering(Box::new(|_| Ok(()))).0;
         let sends = Sends {

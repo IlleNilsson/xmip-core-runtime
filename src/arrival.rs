@@ -58,6 +58,7 @@
 //! Dead Message saying why.
 
 use authenticate::authenticate;
+use authenticate::mechanism;
 use authorize::{Action, Attempt, authorize};
 use context::{IdentityFacts, UncheckedClaim};
 use identify::{IdentifyError, Presented, StreamArrival, identify_message, identify_transport};
@@ -65,7 +66,7 @@ use journey::{Journey, JourneyMessageRef};
 use message::{Message, MessageSection};
 use receive::ReceivedStream;
 use route::{Dispatch, Promoted};
-use xcore::{JourneyId, Layer, MessageId, SectionId, StreamId, mechanism};
+use xcore::{JourneyId, Layer, MessageId, SectionId, StreamId};
 
 use crate::generation::ReceivedWork;
 use crate::message_path::Runtime;
@@ -398,26 +399,29 @@ mod tests {
     use super::*;
     use crate::fixture::{Always, Open};
     use std::assert_matches;
+    use xcore::mechanism::stand_in;
 
     // The spine end to end, so the departure half is exercised from here rather
     // than in isolation: what a Message departs with is decided by what it
     // arrived with, and a test that stubbed the join would not catch the case
     // that matters.
-    use crate::departure::{Departed, Progress, depart_to};
+    use crate::departure::{Departed, Progress, depart_to, said};
     use crate::generation::ReceivedWork;
     use crate::message_path::Runtime;
     use crate::parties::Parties;
+    use crate::presenting::{Presentation, Shown};
     use crate::receiving::ReceiveGate;
     use crate::sending::{Sending, Sends};
     use authenticate::{Acceptance, Authenticator, Refusal};
     use authorize::Authorizer;
+    use configure::presenting::{Holder, Presents};
     use context::{Minimum, Required, Verified};
     use expression::Expression;
     use identify::{MessageIdentifier, TransportIdentifier};
     use message::MessageTreatment;
     use party::{Identity, Party, PartyKind};
     use route::{Gathering, Subscriber, Subscription, publish};
-    use send::{SendChain, SendLevel};
+    use send::SendLevel;
     use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
     use transport::{Arrived as Delivered, Directions, Transport, TransportError};
@@ -480,7 +484,7 @@ mod tests {
 
     impl MessageIdentifier for ReadsInterchange {
         fn mechanism(&self) -> Mechanism {
-            mechanism::edi_x12_interchange()
+            stand_in::edi_x12_interchange()
         }
 
         fn identify(&self, message: &Message) -> Result<Option<Presented>, IdentifyError> {
@@ -490,7 +494,7 @@ mod tests {
             })?;
 
             Ok(text.split('*').nth(6).map(|value| {
-                Presented::detected(mechanism::edi_x12_interchange(), format!("ISA06={value}"))
+                Presented::detected(stand_in::edi_x12_interchange(), format!("ISA06={value}"))
             }))
         }
     }
@@ -553,13 +557,15 @@ mod tests {
         }
     }
 
-    /// One Send Port, Billing, whose Port declares Xmip's own identity.
+    /// One Send Port, Billing, whose Port names the Party Xmip presents as
+    /// itself, its SSH key, as the node resolved it starting.
     fn sends(transport: Recording) -> Sends {
         let configured = configure::ConfiguredLocation {
             name: "Billing".to_string(),
             start: true,
             address: "sftp://billing.example/in".to_string(),
             secret: None,
+            party: None,
             contract: None,
             settings: configure::LocationSettings::default(),
             contract_settings: configure::LocationSettings::default(),
@@ -575,9 +581,18 @@ mod tests {
             locations: vec![Sending {
                 target: configured.address.clone(),
                 configured,
-                chain: SendChain {
-                    port: Some(PartyId::new(8)),
-                    ..SendChain::default()
+                presents: Presentation {
+                    presents: Presents {
+                        holder: Holder::Party("xmip".to_string()),
+                        level: SendLevel::Port,
+                        at: "Billing".to_string(),
+                    },
+                    identities: vec![Shown {
+                        mechanism: "ssh-key".to_string(),
+                        value: "SHA256:xmip-outbound".to_string(),
+                        secret: "xmip".to_string(),
+                    }],
+                    unpresented: None,
                 },
                 transport: Box::new(transport),
             }],
@@ -638,7 +653,6 @@ mod tests {
             ids,
             authenticators,
             parties,
-            directory: parties,
             subscriptions,
             // Leaked: a test's Runtime borrows it for the test's length.
             gathering: Box::leak(Box::new(Gathering::of(&[], subscriptions))),
@@ -1288,20 +1302,22 @@ filter = "xmip.party = '{party}'"
         assert_eq!(departed.len(), 1);
         assert!(departed[0].sent(), "got {:?}", departed[0]);
 
-        // The Send Port declared it, not the Location and not the Message.
-        let Departed::Sent {
-            presented_from,
-            presented,
-            ..
-        } = &departed[0]
-        else {
+        // The Send Port named it, not the Location and not the Message: what
+        // the node resolved starting is what the send records, Xmip's key
+        // rather than the certificate the Message arrived under.
+        let Departed::Sent { presented, .. } = &departed[0] else {
             unreachable!()
         };
-        assert_eq!(*presented_from, Some(SendLevel::Port));
-
-        // And the chain resolved Xmip's key rather than the Party's
-        // certificate.
-        assert_eq!(presented.as_deref(), Some("SHA256:xmip-outbound"));
+        assert_eq!(presented.presents.level, SendLevel::Port);
+        assert_eq!(presented.identities[0].value, "SHA256:xmip-outbound");
+        let recorded = said(&departed);
+        assert!(
+            recorded.contains(
+                "presenting the Party 'xmip', named on the Send Port 'Billing': ssh-key \
+                 'SHA256:xmip-outbound' by the secret 'xmip'"
+            ),
+            "{recorded}"
+        );
     }
 
     #[test]
@@ -1451,7 +1467,7 @@ filter = "xmip.party = '{party}'"
 
         // Claimed, not Proven. X12 carries no cryptography and the record has
         // to say so — this is the classic B2B mistake, refused at the type.
-        let isa = Always(mechanism::edi_x12_interchange(), Verified::Claimed);
+        let isa = Always(stand_in::edi_x12_interchange(), Verified::Claimed);
         let authenticators: [&dyn Authenticator; 2] = [&tls, &isa];
 
         let parties = registry();
@@ -1483,7 +1499,7 @@ filter = "xmip.party = '{party}'"
             "van",
             Acceptance::closed()
                 .accepting(&mechanism::mutual_tls())
-                .accepting(&mechanism::edi_x12_interchange()),
+                .accepting(&stand_in::edi_x12_interchange()),
         )
         .taking(Minimum {
             message: Required::Claimed,
@@ -1523,7 +1539,7 @@ filter = "xmip.party = '{party}'"
         // happens to be readable.
         let ids = Counter::default();
         let tls = Always(mechanism::mutual_tls(), Verified::Proven);
-        let isa = Always(mechanism::edi_x12_interchange(), Verified::Claimed);
+        let isa = Always(stand_in::edi_x12_interchange(), Verified::Claimed);
         let authenticators: [&dyn Authenticator; 2] = [&tls, &isa];
 
         let parties = registry();
@@ -1656,7 +1672,7 @@ filter = "xmip.party = '{party}'"
         // the other.
         let ids = Counter::default();
         let tls = Always(mechanism::mutual_tls(), Verified::Proven);
-        let isa = Always(mechanism::edi_x12_interchange(), Verified::Claimed);
+        let isa = Always(stand_in::edi_x12_interchange(), Verified::Claimed);
         let authenticators: [&dyn Authenticator; 2] = [&tls, &isa];
 
         let parties = registry();
@@ -1688,7 +1704,7 @@ filter = "xmip.party = '{party}'"
             "van",
             Acceptance::closed()
                 .accepting(&mechanism::mutual_tls())
-                .accepting(&mechanism::edi_x12_interchange()),
+                .accepting(&stand_in::edi_x12_interchange()),
         )
         .taking(Minimum {
             message: Required::Claimed,

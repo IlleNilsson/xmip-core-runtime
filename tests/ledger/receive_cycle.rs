@@ -6,6 +6,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use authenticate::mechanism;
 use authenticate::{Acceptance, Authenticator};
 use authorize::Authorizer;
 use context::{Minimum, Required};
@@ -15,7 +16,7 @@ use persist::storage::XmipStorage;
 use receive::ReceivedStream;
 use route::{Gathering, Subscriber, Subscription};
 use xaudit::program_audit::ProgramAudit;
-use xcore::{SystemClock, UuidV7Generator, mechanism};
+use xcore::{SystemClock, UuidV7Generator};
 use xmip_core_runtime::budget::{Lane, NodeBudget};
 use xmip_core_runtime::configured_subscription::ConfiguredSubscription;
 use xmip_core_runtime::fixture::{Always, Open};
@@ -156,7 +157,6 @@ pub fn on_working_node<T>(
         ids: &UuidV7Generator,
         authenticators: &authenticators,
         parties: &parties,
-        directory: &parties,
         subscriptions,
         gathering: &gathering,
         treatment: MessageTreatment::default(),

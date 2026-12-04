@@ -11,8 +11,7 @@ use authenticate::Authenticator;
 use configure::ConfiguredLocation;
 use node::Stage;
 use route::{CONTEXT, Gathering, Source, split};
-use transport::{Guard, NodeLocation, NodeStart, Pinned, Secured};
-use xcore::Secrets;
+use transport::{Guard, NodeLocation, NodeStart, Pinned};
 use xcore::settings::Applies;
 
 use crate::capability_registry::{CapabilityRegistry, Load};
@@ -21,6 +20,7 @@ use crate::execution_tree::ExecutionTree;
 use crate::host::HostService;
 use crate::linked::{Linked, LinkedTransport};
 use crate::parties::Parties;
+use crate::presenting::Held;
 use crate::receiving::{ReceiveGate, Receiving};
 use crate::running::publication::location;
 use crate::sending::{SendGuards, Sending, Sends};
@@ -44,7 +44,7 @@ pub(crate) struct Checked {
 /// `retry` is one this node was built with, and every accepted Party one the
 /// configuration declares.
 pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Vec<String>> {
-    let mut problems = linked.scheme_problems();
+    let mut problems = linked.clashes();
 
     for (stage, location) in started(tree) {
         if linked.transport(location).is_none() {
@@ -73,7 +73,7 @@ pub(crate) fn check(tree: &ExecutionTree, linked: &Linked) -> Result<Checked, Ve
 
     let authenticators: Vec<&dyn Authenticator> =
         linked.authenticators.iter().map(AsRef::as_ref).collect();
-    let parties = Parties::of(&tree.parties, &authenticators).unwrap_or_else(|refused| {
+    let parties = Parties::of(&tree.parties, &linked.declared()).unwrap_or_else(|refused| {
         problems.extend(refused);
         Parties::default()
     });
@@ -262,14 +262,15 @@ pub(crate) fn load(
 
 /// What phase 9 hands the Locations it opens: the Receive Locations' gates,
 /// the guard their receives terminate TLS with, the keys their far ends are
-/// held to, what the Locations of the node share, the secrets they name,
-/// and the node's Clock.
+/// held to, what the Locations of the node share, where the secrets they
+/// present are read — the Administration Database's, and Xmip's own
+/// certificate where the node names one — and the node's Clock.
 pub(crate) type Handed<'a> = (
     Vec<ReceiveGate>,
     Option<&'a Guard>,
     &'a Arc<Pinned>,
     &'a Arc<dyn transport::Sharing>,
-    &'a Arc<dyn Secrets>,
+    Held,
     &'a Arc<dyn xcore::Clock>,
 );
 
@@ -280,8 +281,10 @@ pub(crate) type Handed<'a> = (
 /// as it builds it; ADR-0024, amendment 2026-11-22), and the guard its
 /// receives terminate TLS with where the node has one, the most one
 /// caller's turn on its receives takes (`[tuning] receive_turn`), and the
-/// secret it names, read from `secrets` as it connects (ADR-0019,
-/// amendment 2026-10-29), and held to the direction it serves; each Receive
+/// identities it presents, its own secret or, a Send Location, the first
+/// holder its Send Port, Group or Xmip's own names (ADR-0019 clause 3,
+/// amendment 2026-12-03; `crate::presenting`), each secret read from `held`
+/// as it connects, and held to the direction it serves; each Receive
 /// Location listening once built (`crate::linked::built_on`; the owner,
 /// 2026-11-16, *Bind at open*), a port that is taken refusing the start
 /// here, naming the Location, the address and the port; the Send Ports
@@ -289,7 +292,7 @@ pub(crate) type Handed<'a> = (
 pub(crate) fn open(
     tree: &ExecutionTree,
     linked: &Linked,
-    (gates, guard, pins, sharing, secrets, clock): Handed<'_>,
+    (gates, guard, pins, sharing, held, clock): Handed<'_>,
     (guards, start): (SendGuards, u128),
 ) -> Result<(Vec<Receiving>, Sends), Vec<String>> {
     let at = location(&tree.service.cluster_name, &tree.service.node_name);
@@ -297,34 +300,27 @@ pub(crate) fn open(
     let mut problems = Vec::new();
     let mut built = |location: &ConfiguredLocation, side: Applies| {
         let technology = linked.transport(location)?;
-        let secured = match location.secret_name() {
-            Some(Ok(name)) => Some(Secured::new(name, Arc::clone(secrets))),
-            Some(Err(refused)) => {
-                problems.push(refused);
-                return None;
-            }
-            None => None,
-        };
-        let turn = tree.tuning.receive_turn;
-        let on = (&node, guard, pins, sharing, secured, turn, clock);
+        let on_send = (side == Applies::Send).then_some(tree);
+        let named = (technology.technology(), technology.frames());
+        let linking = (&held, linked.linking());
+        let resolved = crate::presenting::resolved(location, on_send, named, linking);
+        let (presentation, presenting) = resolved.map_err(|why| problems.push(why)).ok()?;
+        let (turn, presenting) = (tree.tuning.receive_turn, (presenting, &linked.presenters));
+        let on = (&node, guard, pins, sharing, presenting, turn, clock);
         match technology.open(location, side, on) {
             Ok(transport) => {
-                let serves = match side {
-                    Applies::Receive => transport.directions().receives(),
-                    _ => transport.directions().sends(),
+                let (serves, act) = match side {
+                    Applies::Receive => (transport.directions().receives(), "receive"),
+                    _ => (transport.directions().sends(), "send"),
                 };
                 if serves {
-                    Some((transport, technology.target(location).to_string()))
+                    let target = technology.target(location).to_string();
+                    Some((transport, target, presentation))
                 } else {
+                    let name = technology.technology();
                     problems.push(format!(
-                        "the Location '{}': {} does not {} (ADR-0010)",
-                        location.name,
-                        technology.technology(),
-                        if side == Applies::Receive {
-                            "receive"
-                        } else {
-                            "send"
-                        }
+                        "the Location '{}': {name} does not {act} (ADR-0010)",
+                        location.name
                     ));
                     None
                 }
@@ -344,7 +340,7 @@ pub(crate) fn open(
         .iter()
         .zip(gates)
         .filter_map(|(configured, gate)| {
-            built(configured, Applies::Receive).map(|(transport, _)| Receiving {
+            built(configured, Applies::Receive).map(|(transport, _, _)| Receiving {
                 configured: configured.clone(),
                 gate,
                 transport,
@@ -358,10 +354,12 @@ pub(crate) fn open(
         .send_locations_to_start
         .iter()
         .filter_map(|configured| {
-            built(configured, Applies::Send).map(|(transport, target)| Sending {
+            // A Send Location's presentation is always resolved.
+            let (transport, target, presents) = built(configured, Applies::Send)?;
+            Some(Sending {
                 configured: configured.clone(),
                 target,
-                chain: send::SendChain::default(),
+                presents: presents?,
                 transport,
             })
         })

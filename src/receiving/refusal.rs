@@ -144,11 +144,11 @@ impl Receiving {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcore::mechanism;
+    use xcore::mechanism::stand_in;
 
     #[test]
     fn a_refused_claim_is_audited_under_its_layer_and_provenance() {
-        let transport = claimed(&Presented::passed(mechanism::ip(), "127.0.0.1"));
+        let transport = claimed(&Presented::passed(stand_in::ip(), "127.0.0.1"));
         assert_eq!(
             transport
                 .get("xmip.transport.mechanism")
@@ -162,7 +162,7 @@ mod tests {
             Some("passed")
         );
         let message = claimed(
-            &Presented::detected(mechanism::edi_x12_interchange(), "ISA06=PARTYX")
+            &Presented::detected(stand_in::edi_x12_interchange(), "ISA06=PARTYX")
                 .with_proof("never", "kept"),
         );
         assert_eq!(

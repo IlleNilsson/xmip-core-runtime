@@ -93,6 +93,7 @@ fn fan_out(
                 name: "All".to_string(),
                 send_ports: PORTS.iter().map(ToString::to_string).collect(),
                 correlation: None,
+                party: None,
             }],
             points: Vec::new(),
         },

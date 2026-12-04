@@ -196,8 +196,9 @@ pub fn act_admitted(held: u64, role: Role, asked: (&str, &str)) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use authenticate::mechanism;
     use context::Verified;
-    use xcore::{Established, mechanism};
+    use xcore::Established;
 
     #[test]
     fn a_word_that_is_no_role_grants_nothing() {

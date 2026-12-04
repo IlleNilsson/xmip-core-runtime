@@ -121,6 +121,7 @@ fn location(name: &str, backlog: Backlog, gate: &ReceiveGate, most: usize) -> Re
             start: true,
             address: format!("backlog://{name}"),
             secret: None,
+            party: None,
             contract: None,
             settings: configure::LocationSettings::default(),
             contract_settings: configure::LocationSettings::default(),

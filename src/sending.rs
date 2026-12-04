@@ -30,29 +30,31 @@ use configure::{ConfiguredLocation, DesignedSendPort, SendPortGroup};
 use persist::storage::named;
 use resilience::{Attempt, Decision, Guard, judged};
 use route::{Routing, Subscriber};
-use send::SendChain;
 use transport::Transport;
 use xcore::Failure;
 
 use crate::budget::{Ceiling, Lane};
 use crate::departure::{Departed, said};
 use crate::linked::RetryGuard;
+use crate::presenting::Presentation;
 use crate::sequence::{Point, PointKind};
 
 /// Each Send Port's guards, by its name, in the order they are asked.
 pub type SendGuards = BTreeMap<String, Vec<Box<dyn Guard>>>;
 
-/// A Send Location running: its configuration, the chain that resolves the
-/// identity it presents (ADR-0006), and the transport built for it once,
-/// which keeps its connections and sessions between sends
-/// (`transport::pool`).
+/// A Send Location running: its configuration, what it presents, resolved
+/// as its node started (ADR-0019 clause 3; `crate::presenting`), and the
+/// transport built for it once, which keeps its connections and sessions
+/// between sends (`transport::pool`) and the identities it presents.
 pub struct Sending {
     pub configured: ConfiguredLocation,
     /// What each send names as its target, as its technology says
     /// (`crate::linked::LinkedTransport::target`): its address in the
     /// technology's own terms, or the destination its settings name.
     pub target: String,
-    pub chain: SendChain,
+    /// Whose identities it presents, found at which level, and each one
+    /// handed to its transport: what every send records.
+    pub presents: Presentation,
     pub transport: Box<dyn Transport + Send + Sync>,
 }
 
@@ -359,6 +361,7 @@ mod tests {
             debatch: None,
             requires: Vec::new(),
             allow_large_message: false,
+            party: None,
         }
     }
 
@@ -450,6 +453,7 @@ mod tests {
                 name: "Both".to_string(),
                 send_ports: vec!["Out".to_string(), "Archive".to_string()],
                 correlation: None,
+                party: None,
             }],
             ..Sends::default()
         };

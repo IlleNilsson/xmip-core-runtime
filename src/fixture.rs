@@ -7,12 +7,13 @@
 use std::sync::{Arc, Mutex};
 use xcore::lock::Locked;
 
+use authenticate::mechanism;
 use authenticate::{AuthenticateError, Authenticator};
 use authorize::{Attempt, Authorizer, Decision};
 use context::{IdentityFacts, Verified};
 use identify::Presented;
 use persist::storage::XmipStorage;
-use xcore::{Layer, Mechanism, mechanism};
+use xcore::{Layer, Mechanism};
 
 pub mod authority;
 mod drain;
@@ -149,6 +150,7 @@ impl FarEnd {
                 start: true,
                 address: "far-end://".to_string(),
                 secret: None,
+                party: None,
                 contract: None,
                 settings: configure::LocationSettings::default(),
                 contract_settings: configure::LocationSettings::default(),
@@ -161,7 +163,7 @@ impl FarEnd {
                 correlation: None,
             },
             target: "far-end://".to_string(),
-            chain: send::SendChain::default(),
+            presents: crate::presenting::Presentation::none_by("far-end"),
             transport: Box::new(self),
         }
     }

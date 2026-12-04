@@ -60,13 +60,13 @@ use std::io::Read;
 use authorize::{Action, Attempt, Decision, authorize};
 use context::IdentityFacts;
 use route::Subscriber;
-use send::SendLevel;
 use transport::Outgoing;
 use transport::error::TransportError;
-use xcore::{Purpose, clock::between, spent::on_io};
+use xcore::{clock::between, spent::on_io};
 
 use crate::generation::ReceivedWork;
 use crate::message_path::Runtime;
+use crate::presenting::Presentation;
 use crate::sending::{Destination, Port, Sending, Sends};
 
 mod progress;
@@ -82,14 +82,11 @@ pub type Kept<'a> = dyn Fn() -> Result<(), String> + 'a;
 pub enum Departed {
     Sent {
         to: Subscriber,
-        /// Which artifact decided the identity presented, or `None` where
-        /// nothing in the chain declared one.
-        presented_from: Option<SendLevel>,
-        /// The value of the identity the chain resolved to, as its Party
-        /// holds it for sending (ADR-0006). The transport's `send` takes no
-        /// identity, so a Location presents what its own settings give it;
-        /// this records what the chain decided.
-        presented: Option<String>,
+        /// What the Send Location presented (ADR-0019 clause 3; ADR-0006):
+        /// whose, found at which level, and each identity by its mechanism,
+        /// value and secret's name — never the secret — as its node
+        /// resolved it and handed it to its transport.
+        presented: Presentation,
     },
     /// Routing named a destination this node has no Send Location for.
     ///
@@ -243,19 +240,6 @@ fn depart_one(
         });
     }
 
-    // ADR-0006. The first identity found walking Location, Port, Group,
-    // Sending Process is the one presented — resolved independently of
-    // whatever identity the Message arrived under, because the target only
-    // cares which identity Xmip presents.
-    let resolved = sending.chain.resolve();
-    let party = resolved.and_then(|(party_id, _)| runtime.directory.party(party_id));
-    let presented = party.as_ref().and_then(|party| {
-        party
-            .configured_for(Purpose::Send)
-            .next()
-            .map(|identity| identity.value.clone())
-    });
-
     // What the send holds, within its lane's byte budget for sends — the
     // large lane's where its Send Port takes large Messages (open problem
     // 256): the whole Message where its transport gathers it — refused in
@@ -334,10 +318,12 @@ fn depart_one(
         return None;
     }
     Some(match sent {
+        // ADR-0006: what is presented was resolved as the node started,
+        // independently of whatever identity the Message arrived under,
+        // because the target only cares which identity Xmip presents.
         Ok(()) => Departed::Sent {
             to,
-            presented_from: resolved.map(|(_, level)| level),
-            presented,
+            presented: sending.presents.clone(),
         },
         Err(failure) => Departed::Failed {
             to,
@@ -356,6 +342,9 @@ pub fn said(departed: &[Departed]) -> String {
     departed
         .iter()
         .map(|one| match one {
+            Departed::Sent { to, presented } if presented.presented() => {
+                format!("sent to {to} presenting {presented}")
+            }
             Departed::Sent { to, .. } => format!("sent to {to}"),
             Departed::NoSuchDestination { to } => format!("no Send Location for {to}"),
             Departed::ProcessNotRun { to } => format!("{to} is run by no runtime yet"),

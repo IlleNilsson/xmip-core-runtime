@@ -5,14 +5,16 @@
 //! `[[parties]]` names each identity's mechanism by a word, and a mechanism
 //! is declared by the module that implements it, never built from
 //! configuration (`xcore::mechanism`). So the word is looked up among the
-//! declarations: first the mechanisms this node's authenticators declare,
-//! which a third party's module may add to, then those Xmip declares itself
-//! (`xcore::mechanism::named`). A word nothing declares is refused as the
-//! node starts, in words.
+//! declarations of the modules the program links, a third party's among
+//! them (`crate::linked::Linked::declared`; ADR-0068, amendment
+//! 2026-12-04). A word nothing declares is refused as the node starts, in
+//! words.
 //!
 //! The gates ask whose a verified value is, after it was verified and never
-//! before; the send side asks which identity a Party presents (ADR-0006).
-//! One list answers both, because a deployment has one set of Parties.
+//! before. The send side reads which identities a Party presents from the
+//! configuration as the node starts (`crate::presenting`; ADR-0019 clause
+//! 3), and this list refuses, as it is built, a `send` identity whose
+//! secret is no secret's name.
 //!
 //! A node serving lends its Parties to its process while it serves
 //! ([`Parties::serve`]): a program in that process — one that loaded the
@@ -23,35 +25,22 @@
 use std::sync::{Arc, Mutex, Weak};
 use xcore::lock::Locked;
 
-use authenticate::{Authenticator, PartyRegistry};
+use authenticate::PartyRegistry;
 use configure::{PartyConfiguration, PartyIdentity};
 use party::{Identity, Party};
-use xcore::{Mechanism, PartyId, Purpose, SecretName};
+use xcore::{Mechanisms, PartyId, Purpose, SecretName};
 
 /// The Parties of every node serving in this process, as each started.
 static SERVING: Mutex<Vec<Weak<Parties>>> = Mutex::new(Vec::new());
 
-/// A Party, by the identifier the gates handed back.
-///
-/// Separate from [`PartyRegistry`], which answers with a `PartyId` and nothing
-/// more. `architecture.toml` gives the three gates no dependency on
-/// `xmip-core-party`, so a gate cannot read a Party's identities even by
-/// accident; the runtime can, because the send side genuinely needs to —
-/// ADR-0006 resolves *which* Party's identity to present through the Send
-/// Location chain, and something then has to produce it.
-pub trait PartyDirectory: Send + Sync {
-    fn party(&self, party_id: PartyId) -> Option<Party>;
-}
-
-/// The Parties a node knows, answering both the gates' question (whose is
-/// this verified value) and the send side's (which identity does this Party
-/// present).
+/// The Parties a node knows, answering the gates' question: whose is this
+/// verified value.
 #[derive(Clone, Debug, Default)]
 pub struct Parties(pub Vec<Party>);
 
 impl Parties {
     /// The Parties `configured` declares, each identity's mechanism the one
-    /// declared under its word by `authenticators` or by Xmip.
+    /// declared under its word among `declared`, the program's.
     ///
     /// A Party without its identifier is left out: `configure::party`
     /// refuses it, in words, as the node's configuration is bound.
@@ -61,7 +50,7 @@ impl Parties {
     /// secret is not a secret's name, one sentence each.
     pub fn of(
         configured: &[PartyConfiguration],
-        authenticators: &[&dyn Authenticator],
+        declared: &dyn Mechanisms,
     ) -> Result<Self, Vec<String>> {
         let mut problems = Vec::new();
         let mut parties = Vec::new();
@@ -69,7 +58,7 @@ impl Parties {
             let Some(id) = written.id else { continue };
             let mut party = Party::new(id, None, &written.name);
             for identity in &written.identities {
-                match built(identity, authenticators) {
+                match built(identity, declared) {
                     Ok(identity) => party = party.with(identity),
                     Err(why) => problems.push(format!("the Party '{}' {why}", written.name)),
                 }
@@ -124,27 +113,14 @@ impl Parties {
     }
 }
 
-/// The mechanism declared under `word`: by one of `authenticators`, or by
-/// Xmip itself.
-fn declared(word: &str, authenticators: &[&dyn Authenticator]) -> Option<Mechanism> {
-    authenticators
-        .iter()
-        .map(|authenticator| authenticator.mechanism())
-        .find(|mechanism| mechanism.name() == word)
-        .or_else(|| xcore::mechanism::named(word))
-}
-
 /// `written` as the Party holds it, or why not, completing a sentence
 /// that starts with the Party.
-fn built(
-    written: &PartyIdentity,
-    authenticators: &[&dyn Authenticator],
-) -> Result<Identity, String> {
+fn built(written: &PartyIdentity, declared: &dyn Mechanisms) -> Result<Identity, String> {
     let (word, value) = (written.mechanism.as_str(), written.value.as_str());
-    let mechanism = declared(word, authenticators).ok_or_else(|| {
+    let mechanism = declared.named(word).ok_or_else(|| {
         format!(
-            "has an identity under '{word}', a mechanism neither this node's \
-             authenticators nor Xmip declare"
+            "has an identity under '{word}', a mechanism no module this program \
+             links declares"
         )
     })?;
     let secret = || {
@@ -173,18 +149,16 @@ impl PartyRegistry for Parties {
     }
 }
 
-impl PartyDirectory for Parties {
-    fn party(&self, party_id: PartyId) -> Option<Party> {
-        self.0
-            .iter()
-            .find(|party| party.party_id == party_id)
-            .cloned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcore::Mechanism;
+
+    /// The mechanisms the identify capability declares, `mutual-tls` and
+    /// `ssh-key` among them: what a program linking it looks a word up in.
+    fn declared() -> Vec<Mechanism> {
+        identify::mechanism::declared()
+    }
 
     fn party(name: &str, identities: Vec<PartyIdentity>) -> PartyConfiguration {
         PartyConfiguration::new(name, identities)
@@ -201,7 +175,7 @@ mod tests {
             party("second", vec![receiving("second")]),
         ];
         let second = configured[1].id;
-        let parties = Parties::of(&configured, &[]).expect("declared mechanisms");
+        let parties = Parties::of(&configured, &declared()).expect("declared mechanisms");
 
         let resolve = |mechanism, purpose, value| parties.resolve(mechanism, purpose, value);
         assert_eq!(
@@ -227,11 +201,12 @@ mod tests {
         let sent = PartyIdentity::new("ssh-key", Purpose::Send, "xmip").presenting("party-sftp");
         let configured = vec![party("party-x", vec![receiving("party-x"), sent])];
         let id = configured[0].id.expect("minted");
-        let parties = Parties::of(&configured, &[]).expect("declared mechanisms");
+        let parties = Parties::of(&configured, &declared()).expect("declared mechanisms");
 
-        let found = parties.party(id).expect("the directory holds it");
+        let found = parties.0.iter().find(|party| party.party_id == id);
+        let found = found.expect("it holds it");
         let presented = found.configured_for(Purpose::Send).next().expect("one");
-        assert_eq!(presented.mechanism, xcore::mechanism::ssh_key());
+        assert_eq!(presented.mechanism, authenticate::mechanism::ssh_key());
         assert_eq!(
             presented
                 .secret
@@ -246,8 +221,13 @@ mod tests {
     fn a_node_lends_its_parties_to_the_process_while_it_holds_them() {
         let configured = vec![party("lent", vec![receiving("lent")])];
         let id = configured[0].id.expect("minted");
-        let held = Arc::new(Parties::of(&configured, &[]).expect("declared mechanisms"));
-        let lent = || Parties::serving().party(id).is_some();
+        let held = Arc::new(Parties::of(&configured, &declared()).expect("declared mechanisms"));
+        let lent = || {
+            Parties::serving()
+                .0
+                .iter()
+                .any(|party| party.party_id == id)
+        };
 
         assert!(!lent(), "not before it serves");
         Parties::serve(&held);
@@ -259,12 +239,13 @@ mod tests {
     #[test]
     fn a_mechanism_nothing_declares_is_refused_in_words() {
         let unknown = PartyIdentity::new("carrier-pigeon", Purpose::Receive, "v");
-        let refused = Parties::of(&[party("party-x", vec![unknown])], &[]).expect_err("unknown");
+        let refused =
+            Parties::of(&[party("party-x", vec![unknown])], &declared()).expect_err("unknown");
         assert_eq!(
             refused,
             [
-                "the Party 'party-x' has an identity under 'carrier-pigeon', a mechanism \
-                 neither this node's authenticators nor Xmip declare"
+                "the Party 'party-x' has an identity under 'carrier-pigeon', a mechanism no \
+                 module this program links declares"
             ]
         );
     }
@@ -272,7 +253,8 @@ mod tests {
     #[test]
     fn a_send_identity_without_its_secret_is_refused_in_words() {
         let unnamed = PartyIdentity::new("ssh-key", Purpose::Send, "xmip");
-        let refused = Parties::of(&[party("party-x", vec![unnamed])], &[]).expect_err("unnamed");
+        let refused =
+            Parties::of(&[party("party-x", vec![unnamed])], &declared()).expect_err("unnamed");
         assert!(
             refused[0].starts_with("the Party 'party-x' has the ssh-key identity 'xmip' for send"),
             "{refused:?}"

@@ -4,11 +4,12 @@
 
 use std::time::Instant;
 
+use authenticate::mechanism;
 use context::IdentityFacts;
 use journey::{Journey, JourneyState};
 use message::Message;
 use persist::storage::Claimed;
-use xcore::{JourneyId, Mechanism, mechanism};
+use xcore::{JourneyId, Mechanism};
 
 use super::steps::{Step, Steps};
 use crate::generation::ReceivedWork;

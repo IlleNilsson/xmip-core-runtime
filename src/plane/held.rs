@@ -304,8 +304,9 @@ pub fn revoke(by: Prover) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use authenticate::mechanism;
     use context::Verified;
-    use xcore::{Established, mechanism};
+    use xcore::Established;
 
     fn caller(verified: Verified) -> AuthenticatedIdentity {
         AuthenticatedIdentity::new(

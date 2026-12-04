@@ -416,6 +416,7 @@ mod tests {
             start: true,
             address: "out".to_string(),
             secret: None,
+            party: None,
             contract: None,
             settings: configure::LocationSettings::default(),
             contract_settings: configure::LocationSettings::default(),

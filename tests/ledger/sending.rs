@@ -154,6 +154,7 @@ pub fn port(name: &str, shaped: impl FnOnce(&mut DesignedSendPort)) -> DesignedS
         debatch: None,
         requires: Vec::new(),
         allow_large_message: false,
+        party: None,
     };
     shaped(&mut port);
     port

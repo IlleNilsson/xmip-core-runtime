@@ -27,7 +27,6 @@ use crate::budget::NodeBudget;
 use crate::dead_message::Unmatched;
 use crate::ledger::{self, Published};
 use crate::outcome::Arrived;
-use crate::parties::PartyDirectory;
 use crate::pickup::Pickup;
 use crate::receiving::ReceiveGate;
 use crate::send_step::SendStep;
@@ -41,7 +40,6 @@ pub struct Runtime<'a> {
     pub ids: &'a dyn IdGenerator,
     pub authenticators: &'a [&'a dyn Authenticator],
     pub parties: &'a dyn PartyRegistry,
-    pub directory: &'a dyn PartyDirectory,
     pub subscriptions: &'a [Subscription],
 
     /// Every name the Subscriptions' filters use, compiled once, when the

@@ -20,8 +20,8 @@
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
+use xcore::Mechanism;
 use xcore::lock::Locked;
-use xcore::{Mechanism, mechanism};
 
 use audit_file::FileSink;
 use expression::Expression;
@@ -164,7 +164,7 @@ struct ReadsWhole;
 
 impl MessageIdentifier for ReadsWhole {
     fn mechanism(&self) -> Mechanism {
-        mechanism::edi_x12_interchange()
+        xcore::mechanism::stand_in::edi_x12_interchange()
     }
 
     fn identify(&self, message: &Message) -> Result<Option<Presented>, IdentifyError> {

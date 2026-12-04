@@ -13,11 +13,14 @@
 //! `[[modules]]`, and the node opens it through the C ABI (ADR-0057); this is
 //! the other way a Module is in a process.
 
+mod technology;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use authenticate::Authenticator;
+use authenticate::present::Presenters;
 use authorize::Authorizer;
 use configure::ConfiguredLocation;
 use identify::{MessageIdentifier, TransportIdentifier};
@@ -25,11 +28,14 @@ use persist::storage::XmipStorage;
 use persist::{Engine, PersistError};
 use route::Source;
 use secret::KeyStore;
-use transport::{Configured, Guard, NodeStart, Pinned, Secured, Sharing, Transport};
+use transport::{Guard, NodeStart, Pinned, Presenting, Sharing, Transport};
 
 use crate::receiving::ReceiveGate;
 use xaudit::program_audit::ProgramAudit;
-use xcore::settings::{Applies, Given, Settings};
+use xcore::Mechanism;
+use xcore::mechanism::Declared;
+
+pub use technology::{LinkedTransport, Open, Waits, built_on, open};
 
 /// A transport built for one Location: the one kept instance its receives or
 /// sends go through.
@@ -39,16 +45,17 @@ pub type Opened = transport::Result<Box<dyn Transport + Send + Sync>>;
 /// for every Location of the start (ADR-0024, amendment 2026-11-22), the guard its receives
 /// terminate TLS with, where its configuration gives one (`crate::receive_certificate`), the
 /// keys its far ends are held to, pinned on first contact under its data directory (`PINNED`),
-/// the secret the Location names, read from the node's Xmip Storage as it connects (ADR-0019,
-/// amendment 2026-10-29), the most one caller's turn on its receives takes, `[tuning]
-/// receive_turn` (ADR-0018, amendment 2026-11-14), and the node's Clock its spans count on
-/// (ADR-0068).
+/// the identities the Location presents, each secret read as it connects, and the presenters
+/// the program links, which its own secret goes out by (ADR-0019 clause 3, amendments
+/// 2026-12-03 and 2026-12-04; `crate::presenting`), the most one caller's turn on its receives
+/// takes, `[tuning] receive_turn` (ADR-0018, amendment 2026-11-14), and the node's Clock its
+/// spans count on (ADR-0068).
 pub type OnNode<'a> = (
     &'a NodeStart,
     Option<&'a Guard>,
     &'a Arc<Pinned>,
     &'a Arc<dyn Sharing>,
-    Option<Secured>,
+    (Option<Presenting>, &'a Presenters),
     std::time::Duration,
     &'a Arc<dyn xcore::Clock>,
 );
@@ -56,158 +63,6 @@ pub type OnNode<'a> = (
 /// The file under a node's data directory its far ends' pinned keys are
 /// kept in (`transport::pinned`; ADR-0019, amendment 2026-10-28).
 pub const PINNED: &str = "pinned-keys";
-
-/// How a Location's transport is built: its address, the side it serves,
-/// what its settings table gave, and the node it is built on.
-pub type Open = fn(&str, Applies, &[(String, Given)], OnNode<'_>) -> Opened;
-
-/// A transport technology linked into the program: its declaration, the
-/// schemes a Location is entered with to choose it, and the one way a
-/// Location builds it (`transport::Configured::open`).
-pub struct LinkedTransport {
-    settings: &'static Settings,
-    schemes: &'static [&'static str],
-    own_target: fn(&str) -> &str,
-    open: Open,
-    waits: Waits,
-}
-
-/// Whether a Receive Location of a technology, at an address and with its
-/// settings, waits for what is sent to it rather than going to look.
-pub type Waits = fn(&str, &[(String, Given)]) -> bool;
-
-impl LinkedTransport {
-    /// The technology `T`, as its own declaration and constructor say.
-    #[must_use]
-    pub fn of<T: Configured + Send + Sync + 'static>() -> Self {
-        Self {
-            waits: waits::<T>,
-            ..Self::opened_by::<T>(open::<T>)
-        }
-    }
-
-    /// The technology `T`, as its own declaration says, built by `open`
-    /// and said to wait for what is sent to it.
-    #[must_use]
-    pub fn opened_by<T: Configured>(open: Open) -> Self {
-        Self {
-            settings: T::SETTINGS,
-            schemes: T::SCHEMES,
-            own_target: T::own_target,
-            open,
-            waits: always,
-        }
-    }
-
-    /// What every send from `location` names as its target, as its
-    /// technology says (`transport::Configured::own_target`): its address in
-    /// the technology's own terms, or the empty target, the destination its
-    /// settings name, where its address names only the server (ADR-0064,
-    /// amendment 2026-11-10).
-    #[must_use]
-    pub fn target<'a>(&self, location: &'a ConfiguredLocation) -> &'a str {
-        (self.own_target)(&location.address)
-    }
-
-    /// The schemes a Location's address is entered with to choose it.
-    #[must_use]
-    pub const fn schemes(&self) -> &'static [&'static str] {
-        self.schemes
-    }
-
-    /// Whether `location`'s address chooses this technology: the scheme it
-    /// is entered with ([`ConfiguredLocation::scheme`]) is one it declares.
-    #[must_use]
-    pub fn chosen_by(&self, location: &ConfiguredLocation) -> bool {
-        self.schemes.contains(&location.scheme().as_str())
-    }
-
-    /// Its module name.
-    #[must_use]
-    pub const fn technology(&self) -> &'static str {
-        self.settings.technology
-    }
-
-    /// The settings it declares.
-    #[must_use]
-    pub const fn settings(&self) -> &'static Settings {
-        self.settings
-    }
-
-    /// Build it for `location`, on `side`, on the node `on`.
-    ///
-    /// # Errors
-    /// What the technology refuses of the Location's address or settings,
-    /// of returning what the node held before it last stopped, or of the
-    /// guard: a Location terminating TLS on a node with no `receive`
-    /// certificate.
-    pub fn open(&self, location: &ConfiguredLocation, side: Applies, on: OnNode<'_>) -> Opened {
-        (self.open)(&location.address, side, &location.settings.given(), on)
-    }
-
-    /// Whether a Receive Location of it at `location` waits for what is
-    /// sent to it — listens — rather than going to look, as the technology
-    /// says of itself (`transport::Waiting`): what an environment opens its
-    /// firewall for. One it refuses to build is said to, so nothing a
-    /// configuration might listen on goes unsaid.
-    #[must_use]
-    pub fn waits(&self, location: &ConfiguredLocation) -> bool {
-        (self.waits)(&location.address, &location.settings.given())
-    }
-}
-
-/// Whether `T`, built for a Receive Location at `address`, waits.
-fn waits<T: Configured + Send + Sync + 'static>(address: &str, given: &[(String, Given)]) -> bool {
-    T::open(address, Applies::Receive, given).map_or(true, |built| {
-        matches!(built.waiting(), transport::Waiting::Waits(_))
-    })
-}
-
-/// Said to wait, where nothing else is known.
-const fn always(_: &str, _: &[(String, Given)]) -> bool {
-    true
-}
-
-/// `T` built from a Location and given its node ([`built_on`]); public so a
-/// test's [`Open`] can wrap it, as the running tests count what a node builds.
-///
-/// # Errors
-/// What the technology refuses of the Location, its node, guard, secret or listener.
-pub fn open<T: Configured + Send + Sync + 'static>(
-    address: &str,
-    side: Applies,
-    given: &[(String, Given)],
-    on: OnNode<'_>,
-) -> Opened {
-    let built = T::open(address, side, given)?;
-    Ok(Box::new(built_on(built, side, on)?))
-}
-
-/// `built` on `side`, given all [`OnNode`] holds, and a Receive Location's
-/// listener (`Configured::listening`; *Bind at open*); public for a test's [`Open`].
-///
-/// # Errors
-/// What the technology refuses of its node, guard, secret or listener.
-pub fn built_on<T: Configured>(
-    built: T,
-    side: Applies,
-    (node, guard, pins, sharing, secured, turn, clock): OnNode<'_>,
-) -> transport::Result<T> {
-    let built = built
-        .on_node(node)?
-        .pinned_by(pins)
-        .shared_by(sharing)
-        .turning_within(turn)
-        .timed_by(clock)
-        .guarded_by(guard)?;
-    if side == Applies::Receive {
-        built.listening()?;
-    }
-    match secured {
-        Some(secured) => built.secured_by(secured),
-        None => Ok(built),
-    }
-}
 
 /// How an engine opens its store at a place: a directory for `RocksDB`, a
 /// file for `SQLite`.
@@ -312,6 +167,15 @@ pub struct Linked {
     /// (ADR-0046).
     pub sources: Vec<Box<dyn Source>>,
     pub authenticators: Vec<Box<dyn Authenticator>>,
+    /// The outward side of each mechanism the program links, its module's:
+    /// what a Location presents an identity by (`authenticate::present`;
+    /// ADR-0019 clause 3 and ADR-0068, amendments 2026-12-04).
+    pub presenters: Presenters,
+    /// The mechanisms the program's modules declare, each by the module
+    /// that implements it, a name declared twice refused as the node
+    /// starts ([`Linked::clashes`]; ADR-0068, amendment 2026-12-04): what a Party's
+    /// identity names its mechanism by.
+    pub mechanisms: Vec<Mechanism>,
     pub policies: Vec<Box<dyn Authorizer>>,
     /// Policies set up from the Locations the node starts, added to
     /// [`Linked::policies`] as it starts.
@@ -355,6 +219,13 @@ impl Linked {
             .find(|linked| linked.chosen_by(location))
     }
 
+    /// What a Location presents by: the presenters, and the mechanisms the
+    /// program's modules declare (`crate::presenting::resolved`).
+    #[must_use]
+    pub fn linking(&self) -> crate::presenting::Linking<'_> {
+        (&self.presenters, &self.mechanisms)
+    }
+
     /// Every linked transport's declaration, by each scheme it is chosen
     /// with: what `configure` holds a Location's settings to.
     #[must_use]
@@ -363,21 +234,51 @@ impl Linked {
             .iter()
             .flat_map(|linked| {
                 linked
-                    .schemes
+                    .schemes()
                     .iter()
-                    .map(|scheme| (*scheme, linked.settings))
+                    .map(|scheme| (*scheme, linked.settings()))
             })
             .collect()
     }
 
-    /// One sentence for each scheme two linked transports both declare:
-    /// an address entered with it could choose either.
+    /// Every mechanism the program's modules declare, each once: the
+    /// authenticators' and presenters' ([`Linked::mechanisms`]) and the
+    /// identifiers'. What a Party's identity names its mechanism by
+    /// (`crate::parties`); a name two modules declare is a clash
+    /// ([`Linked::clashes`]).
     #[must_use]
-    pub fn scheme_problems(&self) -> Vec<String> {
+    pub fn declared(&self) -> Vec<Mechanism> {
+        let transport = self.transport_identifiers.iter().map(|one| one.mechanism());
+        let message = self.message_identifiers.iter().map(|one| one.mechanism());
+        let mut declared: Vec<Mechanism> = Vec::new();
+        for mechanism in self
+            .mechanisms
+            .iter()
+            .cloned()
+            .chain(transport)
+            .chain(message)
+        {
+            if !declared.contains(&mechanism) {
+                declared.push(mechanism);
+            }
+        }
+        declared
+    }
+
+    /// One sentence for each name two linked modules both declare: a
+    /// scheme two transports declare, which an address entered with could
+    /// choose either by, and a mechanism two modules declare, which a
+    /// Party's identity could name either by (`xcore::mechanism::Declared`).
+    #[must_use]
+    pub fn clashes(&self) -> Vec<String> {
         let mut problems = Vec::new();
         for (at, first) in self.transports.iter().enumerate() {
             for second in &self.transports[at + 1..] {
-                for scheme in first.schemes.iter().filter(|s| second.schemes.contains(s)) {
+                for scheme in first
+                    .schemes()
+                    .iter()
+                    .filter(|s| second.schemes().contains(s))
+                {
                     problems.push(format!(
                         "the scheme '{scheme}' is declared by both {} and {}",
                         first.technology(),
@@ -385,6 +286,9 @@ impl Linked {
                     ));
                 }
             }
+        }
+        if let Err(clash) = Declared::collect(self.declared()) {
+            problems.push(clash);
         }
         problems
     }
@@ -402,8 +306,9 @@ impl Linked {
 mod tests {
     use super::*;
     use tcp::TcpTransport;
+    use transport::Configured;
     use transport::{Arrivals, Arrived, Directions, Outgoing, Sending, Waiting};
-    use xcore::settings::Read;
+    use xcore::settings::{Read, Settings};
 
     /// A technology whose address names a broker and whose settings name
     /// the topic on it, as Kafka's do.
@@ -452,6 +357,7 @@ mod tests {
             start: true,
             address: address.to_string(),
             secret: None,
+            party: None,
             contract: None,
             settings: configure::LocationSettings::default(),
             contract_settings: configure::LocationSettings::default(),

@@ -113,6 +113,7 @@ pub(super) fn location(
             start: true,
             address: address.to_string(),
             secret: None,
+            party: None,
             contract: None,
             settings: configure::LocationSettings::default(),
             contract_settings: configure::LocationSettings::default(),

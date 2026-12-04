@@ -23,6 +23,7 @@
 //! names; an account no Party holds, or more than one, is refused and
 //! audited (ADR-0019, amendment 2026-11-11).
 
+use authenticate::mechanism;
 use authenticate::x509::Name;
 use authenticate::{Acceptance, Authenticator, Handshake, PeerCredentials};
 use context::AuthenticatedIdentity;
@@ -31,7 +32,7 @@ use identify::Presented;
 use identify::evidence::{MUTUAL_TLS_HANDSHAKE, PEER_CREDENTIALS_SYSTEM};
 use xaudit::program_audit::ProgramAudit;
 use xcluster::delivery::subscriber::Subscriber;
-use xcore::{Mechanism, Purpose, mechanism};
+use xcore::{Mechanism, Purpose};
 use xevent::filter::Filter;
 
 use crate::parties::Parties;
@@ -185,6 +186,12 @@ mod tests {
     use audit_file::FileSink;
     use context::Verified;
 
+    /// The mechanism a caller in this process is resolved by, the one a
+    /// program serving here declares.
+    fn declared() -> Vec<Mechanism> {
+        vec![mechanism::peer_credentials()]
+    }
+
     #[test]
     fn the_account_the_system_names_is_a_proven_caller_and_no_account_none() {
         let caller = local(r"CORP\jane").expect("proven");
@@ -205,7 +212,7 @@ mod tests {
                 r"CORP\jane",
             )],
         )];
-        let parties = Parties::of(&configured, &[]).expect("declared");
+        let parties = Parties::of(&configured, &declared()).expect("declared");
 
         let jane = local_of(r"CORP\jane", &parties).expect("proven");
         assert_eq!(jane.party_id, configured[0].id);
@@ -232,7 +239,7 @@ mod tests {
 
         for order in [[&first, &second], [&second, &first]] {
             let configured: Vec<_> = order.into_iter().cloned().collect();
-            let parties = Parties::of(&configured, &[]).expect("declared");
+            let parties = Parties::of(&configured, &declared()).expect("declared");
             let refused = subscriber_as(r"CORP\shared", &parties, &filter, &audit)
                 .expect_err("two Parties hold it");
             assert!(refused.contains("is held by 2 Parties"), "{refused}");
@@ -240,7 +247,7 @@ mod tests {
             assert!(refused.contains("'on-call'"), "{refused}");
         }
 
-        let alone = Parties::of(std::slice::from_ref(&first), &[]).expect("declared");
+        let alone = Parties::of(std::slice::from_ref(&first), &declared()).expect("declared");
         let subscriber = subscriber_as(r"CORP\shared", &alone, &filter, &audit).expect("one");
         assert_eq!(Some(subscriber.party()), first.id);
     }

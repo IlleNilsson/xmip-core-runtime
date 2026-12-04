@@ -118,6 +118,7 @@ fn serve(test: &str, waiting: Waiting, fails: bool, pace: Pace, stop_at_last: bo
                 start: true,
                 address: "idle://in".to_string(),
                 secret: None,
+                party: None,
                 contract: None,
                 settings: configure::LocationSettings::default(),
                 contract_settings: configure::LocationSettings::default(),

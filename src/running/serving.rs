@@ -90,7 +90,6 @@ pub(super) fn serve(served: Served, stopping: Arc<Stopping>, tally: Arc<Tally>) 
             ids: &UuidV7Generator,
             authenticators: &authenticators,
             parties: &*parties,
-            directory: &*parties,
             subscriptions: &subscriptions,
             gathering: &gathering,
             treatment: MessageTreatment::default(),

@@ -13,13 +13,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use authenticate::mechanism;
 use authorize::{Action, Attempt, Authorizer, Decision};
 use context::IdentityFacts;
 use context::property::TLS_PEER_SUBJECT;
 use identify::{IdentifyError, Presented, StreamArrival, TransportIdentifier};
 use net::fixture::unheld;
 use tcp::TcpTransport;
-use xcore::{Layer, Mechanism, mechanism};
+use xcore::{Layer, Mechanism};
 
 use crate::fixture::{Always, Authority, started};
 use crate::linked::{Linked, LinkedTransport, Started};

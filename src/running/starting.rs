@@ -71,6 +71,7 @@ impl Running {
         let base = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
         let certificates = certificate_standing::CertificateStanding::configured(&document, base);
         let operate = document.operate.clone();
+        let own = crate::presenting::OwnCertificate::configured(operate.as_ref(), base);
         let bound = bound_nodes(&document);
         // Read once more as the storage plan below refuses words that are no
         // role: by then this is the node's declaration.
@@ -116,7 +117,7 @@ impl Running {
         // transport carry the one (ADR-0024, amendment 2026-11-22).
         let process = crate::membership::process();
         let handed = (gates, (guards, process), guard, data.as_path());
-        let (receiving, sends) = opened(&tree, &linked, handed, &storage, &clock)?;
+        let (receiving, sends) = opened(&tree, &linked, handed, (&storage, own), &clock)?;
         let scope = publication::location(&tree.service.cluster_name, &tree.service.node_name);
         let routes = routes(&receiving, &tree);
         let configured = routes.then(|| ConfiguredSubscription::of(&applications, &files));
@@ -270,24 +271,24 @@ fn validated(
 /// its own bound, `[tuning] receive_handshake`, apart from each Location's
 /// own wait; the keys its far ends presented first kept across
 /// restarts under `data` (ADR-0019, amendment 2026-10-28); a secret read
-/// from `storage` as a Location connects; its spans counted on `clock`.
+/// from `storage` as a Location connects, and Xmip's own certificate from
+/// `own`'s files; its spans counted on `clock`.
 fn opened(
     tree: &ExecutionTree,
     linked: &Linked,
     (gates, guards, guard, data): (Vec<ReceiveGate>, (SendGuards, u128), Option<Guard>, &Path),
-    storage: &Reached,
+    (storage, own): (&Reached, Option<crate::presenting::OwnCertificate>),
     clock: &Arc<dyn Clock>,
 ) -> Result<(Vec<Receiving>, Sends), Refusal> {
     let guard = guard.map(|guard| guard.handshaking_within(tree.tuning.receive_handshake));
     let pins = Arc::new(Pinned::kept_at(data.join(crate::linked::PINNED)));
     let sharing: Arc<dyn transport::Sharing> = Arc::new(transport::Shared::default());
-    let secrets: Arc<dyn xcore::Secrets> = Arc::new(persist::storage::StoredSecrets(Arc::clone(
-        storage.storage(),
-    )));
+    let secrets = persist::storage::StoredSecrets(Arc::clone(storage.storage()));
+    let held = crate::presenting::Held::new(Arc::new(secrets), own);
     open(
         tree,
         linked,
-        (gates, guard.as_ref(), &pins, &sharing, &secrets, clock),
+        (gates, guard.as_ref(), &pins, &sharing, held, clock),
         guards,
     )
     .map_err(|problems| Refusal::at(StartupPhase::AcceptWork, problems))
